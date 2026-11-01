@@ -28,7 +28,6 @@ Tools live in `src/ros_mcp/tools/<domain>.py`. Each file owns one domain (topics
    - Must send a zero-velocity stop command as the last action before returning
    - Use `turn_by_angle` / `move_by_distance` for pure rotation and straight-line motion
    - Do NOT use `publish_for_durations` for simple rotation/translation — it forces the caller to compute duration, which is error-prone
-   - If `publish_for_durations` is used for angular motion: `duration = (angle_deg × π/180) / angular_velocity_rad_s`
 
 ## Dashboard sync — the highest-cost rule to forget
 

@@ -15,7 +15,6 @@ Tools are registered in `src/ros_mcp/tools/` and wired up in `src/ros_mcp/server
 - Tool descriptions must include units and a concrete example call
 - Motion tools must send a zero-velocity stop command as their last action
 - Use `turn_by_angle` / `move_by_distance` for rotation and straight-line motion — do not use `publish_for_durations` for these; it requires the caller to compute `duration = angle_rad / angular_velocity` and is error-prone
-- When using `publish_for_durations` for angular motion: `duration = (angle_deg × π/180) / angular_velocity_rad_s`
 
 ## Simulator cmd_vel topics
 
@@ -38,7 +37,7 @@ All containers must use the same DDS middleware. The rosbridge container require
 Isaac Sim uses FastDDS (ROS 2 default). The turtlesim setup forces CycloneDDS on rosbridge — do not reuse that compose file for Isaac Sim.
 
 `docker/docker-compose.isaac-sim.yml` starts rosbridge with:
-- `network_mode: host` — container shares host network, sees Isaac Sim DDS multicast
+- `network_mode: host` — sees Isaac Sim DDS multicast
 - No `RMW_IMPLEMENTATION` — falls back to FastDDS, matching Isaac Sim
 
 The MCP server runs separately: `ROSBRIDGE_IP=127.0.0.1 make server-http`.
