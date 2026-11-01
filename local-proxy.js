@@ -18,7 +18,7 @@ if (fs.existsSync(envFile)) {
 }
 
 const PORT = 7337;
-const MODEL = "claude-sonnet-4-6";
+const MODEL = "claude-sonnet-5-5";
 const MAX_RPM = 60;
 
 const token = process.env.CLAUDE_CODE_OAUTH_TOKEN;
