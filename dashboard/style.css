@@ -1158,6 +1158,94 @@ button.status-row:hover {
   background: var(--danger-light);
 }
 
+.btn-stop {
+  /* darker than --danger: white 12px text on it must reach 4.5:1 */
+  background: #c62828;
+  border-color: #c62828;
+  color: #fff;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.btn-stop:hover { background: #b71c1c; }
+
+.live-label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.live-label .btn { margin-left: auto; }
+
+.live-rate {
+  font-variant-numeric: tabular-nums;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text-muted);
+}
+
+.image-view {
+  display: block;
+  max-width: 100%;
+  max-height: 46vh;
+  min-width: 96px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  image-rendering: pixelated;
+}
+
+.drive {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 28px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.drive:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.drive-keys {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.drive-row { display: flex; gap: 4px; }
+
+.drive-key {
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  font-size: 18px;
+  touch-action: none;
+}
+
+.drive-key:active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.drive-speeds {
+  display: grid;
+  grid-template-columns: auto auto auto;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.drive-speeds .input-label { margin: 0; }
+
+.drive-hint {
+  flex-basis: 100%;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .btn-sm {
   height: 28px;
   padding: 0 10px;
@@ -1977,7 +2065,15 @@ html[data-theme="dark"] {
 
 /* ── Responsive ── */
 
+/* The top bar's controls need about 960px in one row. Narrower, it wraps to a second
+   row instead of running off the side, where Stop could not be reached. */
+@media (max-width: 1000px) {
+  .topbar { height: auto; min-height: 48px; flex-wrap: wrap; padding: 8px 12px; gap: 8px; }
+  .topbar-spacer { display: none; }
+}
+
 @media (max-width: 640px) {
+  .topbar-title { display: none; }
   .sidebar-wrap { width: 160px; }
   .main { padding: 14px 16px; }
   .url-input { width: 140px; }

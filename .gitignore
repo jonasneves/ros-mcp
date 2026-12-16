@@ -33,3 +33,6 @@ dashboard/dist/
 
 # Project-specific
 camera/
+
+# Claude Code local settings
+settings.local.json

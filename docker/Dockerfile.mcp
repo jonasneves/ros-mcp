@@ -10,19 +10,14 @@ RUN uv export --no-dev --no-emit-project > requirements.txt
 
 FROM python:3.13-slim
 
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0
-
 WORKDIR /app
 
 COPY --from=builder /app/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY pyproject.toml server.json ./
+COPY pyproject.toml ./
 COPY src/ src/
 COPY server.py .
-COPY robots/ robots/
 
 RUN pip install --no-cache-dir --no-deps .
 

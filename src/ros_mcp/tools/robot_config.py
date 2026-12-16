@@ -1,10 +1,8 @@
-import time
-
 from fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from ros_mcp.utils.config import get_verified_robot_spec_util, get_verified_robots_list_util
-from ros_mcp.utils.websocket import WebSocketManager, parse_json
+from ros_mcp.utils.websocket import WebSocketManager
 
 
 def _detect_ros_version(ws_manager: WebSocketManager) -> dict:
@@ -126,39 +124,16 @@ def register_robot_config_tools(mcp: FastMCP, ws_manager: WebSocketManager) -> N
             readOnlyHint=True,
         ),
     )
-    def get_joint_states(
-        topic: str = "/joint_states",
-        timeout: float = None,  # type: ignore[assignment]
-    ) -> dict:
-        timeout_val = ws_manager.default_timeout if timeout is None else float(timeout)
-
+    def get_joint_states(topic: str = "/joint_states", timeout: float | None = None) -> dict:
         with ws_manager:
-            send_error = ws_manager.send(
-                {
-                    "op": "subscribe",
-                    "topic": topic,
-                    "type": "sensor_msgs/JointState",
-                    "queue_length": 1,
-                }
+            got, errors = ws_manager.collect(
+                {topic: "sensor_msgs/JointState"},
+                ws_manager.default_timeout if timeout is None else timeout,
+                max_messages=1,
             )
-            if send_error:
-                return {"error": f"Failed to subscribe: {send_error}"}
-
-            msg = None
-            end_time = time.time() + timeout_val
-            while time.time() < end_time:
-                raw = ws_manager.receive(timeout=0.5)
-                if raw is None:
-                    continue
-                data = parse_json(raw)
-                if data and data.get("op") == "publish" and data.get("topic") == topic:
-                    msg = data.get("msg", {})
-                    break
-
-            ws_manager.send({"op": "unsubscribe", "topic": topic})
-
-        if msg is None:
-            return {"error": f"Timeout waiting for joint states on {topic}"}
+        if not got:
+            return {"error": "; ".join(errors) or f"Timeout waiting for joint states on {topic}"}
+        msg = got[0][2]
 
         names = msg.get("name", [])
         positions = msg.get("position", [])

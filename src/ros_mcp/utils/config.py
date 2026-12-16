@@ -2,33 +2,22 @@ from pathlib import Path
 
 import yaml
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
-_ROBOTS_DIR = _PROJECT_ROOT / "robots"
-
-
-def load_robot_config(robot_name: str, specs_dir: str) -> dict:
-    """Load a robot configuration YAML file by name.
-
-    Raises FileNotFoundError if the file does not exist.
-    """
-    file_path = Path(specs_dir) / f"{robot_name}.yaml"
-    if not file_path.exists():
-        raise FileNotFoundError(f"Robot config file not found: {file_path}")
-
-    with file_path.open() as f:
-        return yaml.safe_load(f) or {}
+_ROBOTS_DIR = Path(__file__).resolve().parent.parent / "robots"
 
 
 def get_verified_robot_spec_util(name: str) -> dict:
-    """Load and validate a robot spec, returning ``{name: {type, prompts}}``."""
-    name = name.replace(" ", "_")
-    config = load_robot_config(name, str(_ROBOTS_DIR))
+    """Load a robot spec, returning ``{name: {type, prompts}}``.
 
-    if not config:
-        raise ValueError(f"No configuration found for robot '{name}'")
+    The name must be one of the bundled specs: joined to the directory unchecked, a name
+    like ``../../x`` would read any YAML file on the host.
+    """
+    name = name.replace(" ", "_")
+    if name not in get_verified_robots_list_util().get("robots", []):
+        raise FileNotFoundError(f"No robot spec named '{name}'")
+    config = yaml.safe_load((_ROBOTS_DIR / f"{name}.yaml").read_text()) or {}
 
     for field in ("type", "prompts"):
-        if field not in config or config[field] in (None, ""):
+        if not config.get(field):
             raise ValueError(f"Robot '{name}' is missing required field: {field}")
 
     return {name: {"type": config["type"], "prompts": config["prompts"]}}

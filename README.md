@@ -1,82 +1,64 @@
 # ros-mcp
 
-[![Build](https://github.com/jonasneves/ros-mcp/actions/workflows/build-push.yml/badge.svg)](https://github.com/jonasneves/ros-mcp/actions/workflows/build-push.yml)
+[![Check](https://github.com/jonasneves/ros-mcp/actions/workflows/check.yml/badge.svg)](https://github.com/jonasneves/ros-mcp/actions/workflows/check.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 
-Drive ROS robots from an AI agent: a FastMCP server that reaches a robot over the [rosbridge](https://github.com/RobotWebTools/rosbridge_suite) WebSocket and exposes its topics, services, nodes, parameters, and actions as 37 MCP tools — usable from Claude Code, Claude Desktop, Cursor, or any MCP client.
+An MCP server that lets an AI agent inspect and drive a ROS robot. It reaches the robot over the [rosbridge](https://github.com/RobotWebTools/rosbridge_suite) WebSocket, so nothing is installed on the robot beyond rosbridge and the server runs on any machine that can reach it. Built and tested against ROS 2 Jazzy.
 
 ```
-MCP client ──stdio/HTTP──▶ ros-mcp ──ws :9090──▶ rosbridge ──▶ ROS graph
-(Claude, Cursor)                                              (topics, services,
-                                                               nodes, actions, params)
+MCP client ──stdio / HTTP / relay──▶ ros-mcp ──ws :9090──▶ rosbridge ──▶ ROS graph
 ```
 
-The browser dashboard skips the Python server: [roslibjs](https://github.com/RobotWebTools/roslibjs) connects straight to rosbridge from the page, with an embedded AI chat panel.
+A [browser dashboard](dashboard/) offers 20 of the tools from a web page, with no server: [ros-mcp.github.io](https://ros-mcp.github.io).
 
-| Mode | Best for | Bridge path |
-|---|---|---|
-| **Browser dashboard** | Quickest start, no install | page → rosbridge |
-| **Python server — stdio** | Claude Code (local) | client → ros-mcp → rosbridge |
-| **Python server — HTTP** | Claude Desktop, Cursor, remote | client → ros-mcp `:9000` → rosbridge |
-| **Remote CI server** | Shared / cloud-hosted | client → hosted ros-mcp → rosbridge |
+## Run
 
-See [diagram.png](diagram.png) for the full picture.
+The robot side needs rosbridge: `ros2 launch rosbridge_server rosbridge_websocket_launch.xml` (port 9090). No robot? From a clone of this repo, `make turtlesim` starts three simulated ones (needs Docker Compose).
 
-## Quick start
-
-You need a running rosbridge (`ros2 launch rosbridge_server rosbridge_websocket_launch.xml`, default port `9090`) — or use the bundled simulators below.
+**Claude Code**
 
 ```bash
-git clone https://github.com/jonasneves/ros-mcp && cd ros-mcp
+claude mcp add ros-mcp -e ROSBRIDGE_IP=<robot-ip> -- uvx --from git+https://github.com/jonasneves/ros-mcp ros-mcp
 ```
 
-**Browser dashboard** — open [ros-mcp.github.io](https://ros-mcp.github.io), enter your rosbridge WebSocket URL, connect. No install.
+**Claude Desktop, Cursor, any stdio client**
 
-**Claude Code (stdio)**
-```bash
-make configure
+```json
+{ "mcpServers": { "ros-mcp": {
+    "command": "uvx",
+    "args": ["--from", "git+https://github.com/jonasneves/ros-mcp", "ros-mcp"],
+    "env": { "ROSBRIDGE_IP": "<robot-ip>" } } } }
 ```
 
-**Claude Desktop / Cursor (HTTP on :9000)**
-```bash
-ROSBRIDGE_IP=<robot-ip> make server-http
-make configure-desktop
-```
+**HTTP** (`http://<host>:9000/mcp`): add `--transport http --host 0.0.0.0 --port 9000`. There is no sign-in on this transport, so anyone who can reach the port can move the robot. It answers to an IP address or `localhost`; to reach it by hostname, name the host in `ROS_MCP_ALLOWED_HOSTS`.
 
-**Remote CI server** — uses the URL published by the GitHub Actions workflow:
-```bash
-make configure-remote
-```
+**claude.ai, or any client on another network**: `--transport relay` (below).
 
-## Docker simulators
-
-**3× Turtlesim** — simulators and rosbridge start automatically; MCP server at `http://localhost:9000/mcp`:
-```bash
-make turtlesim
-```
-
-**Isaac Sim** — Linux + NVIDIA GPU, Isaac Sim installed, ROS 2 Bridge extension enabled:
-```bash
-make isaac-sim                           # rosbridge (FastDDS, host network)
-ROSBRIDGE_IP=127.0.0.1 make server-http  # MCP server, separate terminal
-```
-On macOS or a remote host, point at a rosbridge already running alongside Isaac Sim: `ROSBRIDGE_IP=<host-ip> make server-http`.
+From a clone, `make configure` adds the server to Claude Code and `make server-http` starts it on port 9000 of every network interface.
 
 ## Tools
 
 | Group | Tools |
 |---|---|
-| Connection | `connect_to_robot`, `ping_robot` |
+| Connection | `connect_to_robot`, `ping_robot`, `detect_ros_version` |
 | Topics | `get_topics`, `get_topic_type`, `get_topic_details`, `get_message_details`, `subscribe_once`, `subscribe_for_duration`, `publish_once`, `publish_for_durations` |
-| Motion | `turn_by_angle`, `move_by_distance`, `move_robots` |
+| Motion | `turn_by_angle`, `move_by_distance`, `move_robots`, `stop_robots`, `get_connected_robots` |
+| Transforms | `get_tf_tree`, `lookup_transform` |
 | Services | `get_services`, `get_service_type`, `get_service_details`, `call_service` |
-| Nodes | `get_nodes`, `get_connected_robots`, `get_node_details` |
+| Nodes | `get_nodes`, `get_node_details` |
 | Actions | `get_actions`, `get_action_details`, `send_action_goal`, `get_action_status`, `cancel_action_goal` |
-| Parameters | `get_parameter`, `set_parameter`, `has_parameter`, `delete_parameter`, `get_parameters`, `get_parameter_details` |
-| Robot config | `detect_ros_version`, `get_verified_robots_list`, `get_verified_robot_spec`, `get_robot_description`, `get_joint_states` |
-| Images | `analyze_previously_received_image` |
+| Parameters | `get_parameters`, `get_parameter`, `get_parameter_details`, `has_parameter`, `set_parameter`, `delete_parameter` |
+| Robot | `get_robot_description`, `get_joint_states`, `get_verified_robots_list`, `get_verified_robot_spec` |
 
-Full signatures, units, and examples: [docs/tools.md](docs/tools.md).
+Each tool's description carries its units and an example call; an MCP client shows them.
+
+What the tools do that a thin rosbridge wrapper does not:
+
+- **Motion holds its velocity.** A base controller drops a command it stops hearing (turtlesim after 1 s, `diff_drive_controller` after 0.5 s), so the motion tools re-send the velocity at 10 Hz and end with a zero velocity, also when the call fails. `stop_robots` ends a motion that is still running or waiting its turn, and cancels action goals.
+- **A bad publish is an error.** ROS 2 rosbridge logs a wrong message type or field name on the robot and tells the client nothing. Publishes are checked against the type definition first, and the error names the field.
+- **A camera topic returns a picture.** `subscribe_once` on a `sensor_msgs/Image` or `CompressedImage` returns the image to the model, and long arrays and strings (scans, point clouds, maps) are cut to their head and length unless asked for whole.
+- **Transforms are composed for you.** `lookup_transform` gives the pose of one frame in another from `/tf` and `/tf_static`.
+- **A goal that outlives its call can still be cancelled.** `send_action_goal` returns at its timeout with the goal still running, and `cancel_action_goal` stops it.
 
 ## Configuration
 
@@ -84,10 +66,30 @@ Full signatures, units, and examples: [docs/tools.md](docs/tools.md).
 |---|---|---|
 | `ROSBRIDGE_IP` | `127.0.0.1` | rosbridge host |
 | `ROSBRIDGE_PORT` | `9090` | rosbridge port |
-| `ROS_DEFAULT_TIMEOUT` | `5.0` | Tool timeout in seconds |
-| `ROS_MCP_RELAY_ALLOW` | — | GitHub logins, comma-separated, that may use `--transport relay`; required by it |
+| `ROS_DEFAULT_TIMEOUT` | `5.0` | Seconds a tool waits for rosbridge |
+| `ROS_MCP_READONLY` | unset | `1` registers only the tools that cannot change the robot: no publish, motion, service call, action goal or parameter write |
+| `ROS_MCP_CORS_ORIGINS` | unset | Extra web origins, comma-separated, allowed to call the HTTP transport from a browser. The dashboard's origin and `localhost` are always allowed; no other page is |
+| `ROS_MCP_ALLOWED_HOSTS` | unset | Extra hostnames, comma-separated, the HTTP transport answers to. By default it answers to `localhost` and IP addresses only, which blocks DNS rebinding |
+| `ROS_MCP_RELAY_ALLOW` | unset | GitHub logins, comma-separated, that may use `--transport relay`; required by it |
 
-`--transport relay` (`make server-relay`) reaches this server from claude.ai, Cursor or VS Code through the author's MCP relay (`relay.site-mcp.com`, on Cloudflare; it passes calls and results through and stores neither), with no public host or tunnel, and prints the address to add. The tools move a robot, so the relay answers only a caller signed in with GitHub as one of `ROS_MCP_RELAY_ALLOW`. The host's key is `~/.config/ros-mcp/relay.key`; delete it to rotate.
+`--transport relay` reaches this server from claude.ai, Cursor or VS Code through the author's MCP relay (`relay.site-mcp.com`), with no public host or tunnel, and prints the address to add. The tools move a robot, so the relay answers only a caller signed in with GitHub as one of `ROS_MCP_RELAY_ALLOW`. The host's key is `~/.config/ros-mcp/relay.key`; delete it to rotate.
+
+## Simulators
+
+| Command | Starts |
+|---|---|
+| `make turtlesim` | Three turtlesim instances (`ts1`, `ts2`, `ts3`, viewable at `localhost:8080`–`8082/vnc.html`), rosbridge on `:9090`, and this server on `localhost:9000/mcp` |
+| `make robots` | The same without the server, for the dashboard |
+| `make isaac-sim` | rosbridge for Isaac Sim (Linux, NVIDIA GPU, ROS 2 Bridge extension on); then `make server-http` |
+
+## Development
+
+```bash
+uv run --extra dev pytest test   # runs against a fake rosbridge, no ROS needed
+uvx ruff check . && uvx ruff format --check .
+```
+
+Derived from [robotmcp/ros-mcp-server](https://github.com/robotmcp/ros-mcp-server) 3.0.1 (Apache 2.0); the PyPI package `ros-mcp` is that project's, not this one.
 
 ## License
 

@@ -1,63 +1,33 @@
+import asyncio
+import base64
+import json
 import math
+import re
 import time
+from typing import Annotated
 
 from fastmcp import FastMCP
-from mcp.types import ToolAnnotations
+from fastmcp.tools.tool import ToolResult
+from mcp.types import ImageContent, TextContent, ToolAnnotations
+from pydantic import Field
 
-from ros_mcp.tools.images import convert_expects_image_hint
 from ros_mcp.utils.websocket import (
     WebSocketManager,
     extract_service_failure_error,
-    parse_input,
-    parse_json,
+    image_jpeg,
+    is_image_like,
+    shrink,
 )
 
-
-def _parse_status_error(raw_response: str | bytes | None) -> str | None:
-    """Return the error message if raw_response is a rosbridge status error, else None."""
-    msg_data = parse_json(raw_response)
-    if msg_data is None:
-        return None
-    if msg_data.get("op") == "status" and msg_data.get("level") == "error":
-        return msg_data.get("msg", "Unknown error")
-    return None
-
-
-def _validate_nonneg_float(value, name: str) -> tuple[float, dict | None]:
-    """Coerce to float >= 0. Returns (coerced_value, error_dict_or_None)."""
-    try:
-        value = float(value)
-    except (ValueError, TypeError):
-        return 0.0, {"error": f"{name} must be a number"}
-    if value < 0:
-        return 0.0, {"error": f"{name} must be >= 0"}
-    return value, None
-
-
-def _validate_pos_int(value, name: str) -> tuple[int, dict | None]:
-    """Coerce to int >= 1. Returns (coerced_value, error_dict_or_None)."""
-    try:
-        value = int(value)
-    except (ValueError, TypeError):
-        return 0, {"error": f"{name} must be an integer"}
-    if value < 1:
-        return 0, {"error": f"{name} must be an integer >= 1"}
-    return value, None
-
-
-def _validate_nonneg_int(value, name: str) -> tuple[int, dict | None]:
-    """Coerce to int >= 0. Returns (coerced_value, error_dict_or_None)."""
-    try:
-        value = int(value)
-    except (ValueError, TypeError):
-        return 0, {"error": f"{name} must be an integer"}
-    if value < 0:
-        return 0, {"error": f"{name} must be an integer >= 0"}
-    return value, None
-
+# Base controllers drop a velocity command that is not refreshed (turtlesim after 1 s,
+# ros2_control's diff_drive_controller after 0.5 s by default), so a held velocity is re-sent.
+_CMD_VEL_PERIOD_S = 0.1
 
 _TWIST_STOP = {"linear": {"x": 0.0}, "angular": {"z": 0.0}}
+_STOPPED = "Stopped by stop_robots"
 _STAMPED_HEADER = {"stamp": {"sec": 0, "nanosec": 0}, "frame_id": ""}
+
+Seconds = Annotated[float, Field(ge=0)]
 
 
 def _wrap_twist(msg_type: str, twist: dict) -> dict:
@@ -67,35 +37,73 @@ def _wrap_twist(msg_type: str, twist: dict) -> dict:
     return twist
 
 
+def is_velocity_topic(topic: str, msg_type: str) -> bool:
+    """A Twist or TwistStamped topic whose name starts with cmd_vel (/cmd_vel, /a/cmd_vel_nav)."""
+    return topic.split("/")[-1].startswith("cmd_vel") and bool(
+        re.search(r"geometry_msgs/(msg/)?Twist(Stamped)?$", msg_type)
+    )
+
+
+def _hold(ws_manager: WebSocketManager, messages: dict[str, dict], duration: float) -> str | None:
+    """Publish each {topic: msg} every _CMD_VEL_PERIOD_S for `duration` seconds.
+    Returns an error string if a send fails."""
+    end = time.monotonic() + duration
+    while (remaining := end - time.monotonic()) > 0:
+        if ws_manager.stopped():
+            return _STOPPED
+        for topic, msg in messages.items():
+            if err := ws_manager.send({"op": "publish", "topic": topic, "msg": msg}):
+                return err
+        time.sleep(min(_CMD_VEL_PERIOD_S, remaining))
+    return _STOPPED if ws_manager.stopped() else None
+
+
+def _with_images(payload: dict, images: list[bytes]) -> dict | ToolResult:
+    if not images:
+        return payload
+    return ToolResult(
+        content=[TextContent(type="text", text=json.dumps(payload))]
+        + [
+            ImageContent(type="image", data=base64.b64encode(i).decode(), mimeType="image/jpeg")
+            for i in images
+        ],
+        structured_content=payload,
+    )
+
+
+def _split_image(msg: dict, max_array_len: int) -> tuple[dict, bytes | None]:
+    """A message ready to return, and its picture when it is an image."""
+    if is_image_like(msg) and (jpeg := image_jpeg(msg)):
+        return {k: v for k, v in msg.items() if k != "data"}, jpeg
+    return shrink(msg, max_array_len), None
+
+
 def register_topic_tools(
     mcp: FastMCP,
     ws_manager: WebSocketManager,
 ) -> None:
-    def _publish_motion(
-        topic: str, msg_type: str, velocity_msg: dict, duration: float
-    ) -> str | None:
-        """Advertise, publish velocity for duration, publish stop, unadvertise.
-
-        Returns an error string on failure, or None on success.
-        """
-        send_error = ws_manager.send({"op": "advertise", "topic": topic, "type": msg_type})
-        if send_error:
-            return f"Failed to advertise topic: {send_error}"
-
+    def _publish_motion(topics: dict[str, tuple[str, dict]], duration: float) -> str | None:
+        """Advertise each {topic: (msg_type, twist)}, hold the velocities for `duration`,
+        then stop every robot. Returns an error string on failure, or None on success."""
+        for topic, (msg_type, _) in topics.items():
+            if problem := ws_manager.publish_problem(topic, msg_type, []):
+                return problem
+            if err := ws_manager.send({"op": "advertise", "topic": topic, "type": msg_type}):
+                return f"Failed to advertise {topic}: {err}"
         try:
-            ws_manager.send(
-                {"op": "publish", "topic": topic, "msg": _wrap_twist(msg_type, velocity_msg)}
+            return _hold(
+                ws_manager,
+                {t: _wrap_twist(ty, twist) for t, (ty, twist) in topics.items()},
+                duration,
             )
-            time.sleep(duration)
         finally:
-            # The stop belongs in `finally`: if the sleep is interrupted or the
-            # publish raises, the robot must still be commanded to stop. A robot
-            # left moving is the one failure mode that must not survive an error.
-            ws_manager.send(
-                {"op": "publish", "topic": topic, "msg": _wrap_twist(msg_type, _TWIST_STOP)}
-            )
-            ws_manager.send({"op": "unadvertise", "topic": topic})
-        return None
+            # The stop belongs in `finally`: a robot left moving is the one failure mode
+            # that must not survive an error.
+            for topic, (msg_type, _) in topics.items():
+                ws_manager.send(
+                    {"op": "publish", "topic": topic, "msg": _wrap_twist(msg_type, _TWIST_STOP)}
+                )
+                ws_manager.send({"op": "unadvertise", "topic": topic})
 
     @mcp.tool(
         description=("Get list of all available ROS topics.\nExample:\nget_topics()"),
@@ -278,357 +286,196 @@ def register_topic_tools(
 
     @mcp.tool(
         description=(
-            "Subscribe to a ROS topic and return the first message received.\n"
+            "Subscribe to a ROS topic and return the first message received. An image "
+            "(sensor_msgs/Image or CompressedImage) comes back as a picture in the same result.\n"
+            "timeout is in seconds (default ROS_DEFAULT_TIMEOUT). msg_type may be omitted for a "
+            "topic that already exists. Arrays longer than max_array_len items, and strings four "
+            "times that, are cut to {length, head}; pass max_array_len=0 for the whole message.\n"
             "Example:\n"
-            "subscribe_once(topic='/cmd_vel', msg_type='geometry_msgs/msg/TwistStamped')\n"
-            "subscribe_once(topic='/slow_topic', msg_type='my_package/SlowMsg', timeout=10.0)  # Use longer timeout for slow topics\n"
-            "subscribe_once(topic='/high_rate_topic', msg_type='sensor_msgs/Image', timeout=5.0, queue_length=5, throttle_rate_ms=100)  # Control message buffering and rate\n"
-            "subscribe_once(topic='/camera/image_raw', msg_type='sensor_msgs/Image', expects_image='true')  # Hint that this is an image for faster processing\n"
-            "subscribe_once(topic='/point_cloud', msg_type='sensor_msgs/PointCloud2', expects_image='false')  # Skip image detection for non-image data"
+            "subscribe_once(topic='/odom')\n"
+            "subscribe_once(topic='/map', msg_type='nav_msgs/msg/OccupancyGrid', timeout=10.0)\n"
+            "subscribe_once(topic='/camera/image_raw')"
         ),
-        annotations=ToolAnnotations(
-            title="Subscribe Once",
-            readOnlyHint=True,
-        ),
+        annotations=ToolAnnotations(title="Subscribe Once", readOnlyHint=True),
+        output_schema=None,
     )
     def subscribe_once(
-        topic: str = "",
+        topic: str,
         msg_type: str = "",
-        expects_image: str = "auto",
-        timeout: float = None,  # type: ignore[assignment]  # FastMCP doesn't support Optional[float]
-        queue_length: int = None,  # type: ignore[assignment]  # FastMCP doesn't support Optional[int]
-        throttle_rate_ms: int = None,  # type: ignore[assignment]  # FastMCP doesn't support Optional[int]
-    ) -> dict:
-        if not topic or not msg_type:
-            return {"error": "Missing required arguments: topic and msg_type must be provided."}
-
-        timeout, err = _validate_nonneg_float(
-            ws_manager.default_timeout if timeout is None else timeout, "timeout"
-        )
-        if err:
-            return err
-
-        queue_length, err = _validate_pos_int(
-            1 if queue_length is None else queue_length, "queue_length"
-        )
-        if err:
-            return err
-
-        throttle_rate_ms, err = _validate_nonneg_int(
-            0 if throttle_rate_ms is None else throttle_rate_ms, "throttle_rate_ms"
-        )
-        if err:
-            return err
-
-        subscribe_msg: dict = {
-            "op": "subscribe",
-            "topic": topic,
-            "type": msg_type,
-            "queue_length": queue_length,
-            "throttle_rate": throttle_rate_ms,
-        }
-
-        expects_image_bool = convert_expects_image_hint(expects_image)
-
+        timeout: Seconds | None = None,
+        max_array_len: Annotated[int, Field(ge=0)] = 1000,
+    ):
         with ws_manager:
-            send_error = ws_manager.send(subscribe_msg)
-            if send_error:
-                return {"error": f"Failed to subscribe: {send_error}"}
-
-            end_time = time.time() + timeout
-            while time.time() < end_time:
-                response = ws_manager.receive(timeout=0.5)
-                if response is None:
-                    continue
-
-                msg_data, was_parsed_as_image = parse_input(response, expects_image_bool)
-
-                if not msg_data:
-                    continue
-
-                if msg_data.get("op") == "status" and msg_data.get("level") == "error":
-                    return {"error": f"Rosbridge error: {msg_data.get('msg', 'Unknown error')}"}
-
-                if msg_data.get("op") == "publish" and msg_data.get("topic") == topic:
-                    ws_manager.send({"op": "unsubscribe", "topic": topic})
-                    if was_parsed_as_image:
-                        msg_content = msg_data.get("msg", {})
-                        filtered_msg = {k: v for k, v in msg_content.items() if k != "data"}
-                        return {
-                            "msg": filtered_msg,
-                            "message": "Image received successfully and saved in the MCP server. Run the 'analyze_previously_received_image' tool to analyze it",
-                        }
-                    return {"msg": msg_data.get("msg", {})}
-
-            ws_manager.send({"op": "unsubscribe", "topic": topic})
-            return {"error": "Timeout waiting for message from topic"}
+            got, errors = ws_manager.collect(
+                {topic: msg_type},
+                ws_manager.default_timeout if timeout is None else timeout,
+                max_messages=1,
+            )
+        if not got:
+            if errors:
+                return {"error": f"Rosbridge error: {'; '.join(errors)}"}
+            return {"error": f"Timeout waiting for a message on {topic}"}
+        msg, jpeg = _split_image(got[0][2], max_array_len)
+        return _with_images({"msg": msg}, [jpeg] if jpeg else [])
 
     @mcp.tool(
         description=(
-            "Subscribe to a topic for a duration and collect messages.\n"
+            "Subscribe to a topic for `duration` seconds (or until max_messages) and return the "
+            "messages with the measured rate_hz. For images, the last one comes back as a picture.\n"
+            "queue_length and throttle_rate_ms (minimum ms between messages, 0 = every message) are "
+            "applied by rosbridge; a throttle lowers the measured rate. Arrays longer than "
+            "max_array_len items are cut to {length, head}; 0 keeps them whole.\n"
             "Example:\n"
-            "subscribe_for_duration(topic='/cmd_vel', msg_type='geometry_msgs/msg/TwistStamped', duration=5, max_messages=10)\n"
-            "subscribe_for_duration(topic='/high_rate_topic', msg_type='sensor_msgs/Image', duration=10, queue_length=5, throttle_rate_ms=100)  # Control message buffering and rate\n"
-            "subscribe_for_duration(topic='/camera/image_raw', msg_type='sensor_msgs/Image', duration=5, expects_image='true')  # Hint that this is an image for faster processing\n"
-            "subscribe_for_duration(topic='/point_cloud', msg_type='sensor_msgs/PointCloud2', duration=5, expects_image='false')  # Skip image detection for non-image data"
+            "subscribe_for_duration(topic='/scan', duration=5, max_messages=10)\n"
+            "subscribe_for_duration(topic='/odom', duration=3, throttle_rate_ms=500)"
         ),
-        annotations=ToolAnnotations(
-            title="Subscribe for Duration",
-            readOnlyHint=True,
-        ),
+        annotations=ToolAnnotations(title="Subscribe for Duration", readOnlyHint=True),
+        output_schema=None,
     )
     def subscribe_for_duration(
-        topic: str = "",
+        topic: str,
         msg_type: str = "",
-        duration: float = 5.0,
-        max_messages: int = 100,
-        queue_length: int = None,  # type: ignore[assignment]  # FastMCP doesn't support Optional[int]
-        throttle_rate_ms: int = None,  # type: ignore[assignment]  # FastMCP doesn't support Optional[int]
-        expects_image: str = "auto",
-    ) -> dict:
-        if not topic or not msg_type:
-            return {"error": "Missing required arguments: topic and msg_type must be provided."}
-
-        duration, err = _validate_nonneg_float(duration, "duration")
-        if err:
-            return err
-
-        max_messages, err = _validate_pos_int(max_messages, "max_messages")
-        if err:
-            return err
-
-        queue_length, err = _validate_pos_int(
-            1 if queue_length is None else queue_length, "queue_length"
-        )
-        if err:
-            return err
-
-        throttle_rate_ms, err = _validate_nonneg_int(
-            0 if throttle_rate_ms is None else throttle_rate_ms, "throttle_rate_ms"
-        )
-        if err:
-            return err
-
-        subscribe_msg: dict = {
-            "op": "subscribe",
-            "topic": topic,
-            "type": msg_type,
-            "queue_length": queue_length,
-            "throttle_rate": throttle_rate_ms,
-        }
-
-        expects_image_bool = convert_expects_image_hint(expects_image)
-
+        duration: Seconds = 5.0,
+        max_messages: Annotated[int, Field(ge=1)] = 100,
+        queue_length: Annotated[int, Field(ge=1)] = 1,
+        throttle_rate_ms: Annotated[int, Field(ge=0)] = 0,
+        max_array_len: Annotated[int, Field(ge=0)] = 1000,
+    ):
         with ws_manager:
-            send_error = ws_manager.send(subscribe_msg)
-            if send_error:
-                return {"error": f"Failed to subscribe: {send_error}"}
-
-            collected_messages = []
-            status_errors = []
-            end_time = time.time() + duration
-
-            while time.time() < end_time and len(collected_messages) < max_messages:
-                response = ws_manager.receive(timeout=0.5)
-                if response is None:
-                    continue
-
-                msg_data, was_parsed_as_image = parse_input(response, expects_image_bool)
-
-                if not msg_data:
-                    continue
-
-                if msg_data.get("op") == "status" and msg_data.get("level") == "error":
-                    status_errors.append(msg_data.get("msg", "Unknown error"))
-                    continue
-
-                if msg_data.get("op") == "publish" and msg_data.get("topic") == topic:
-                    if was_parsed_as_image:
-                        msg_content = msg_data.get("msg", {})
-                        filtered_msg = {k: v for k, v in msg_content.items() if k != "data"}
-                        collected_messages.append(
-                            {
-                                "image_message": "Image received and saved. Use 'analyze_previously_received_image' to analyze it.",
-                                "msg": filtered_msg,
-                            }
-                        )
-                    else:
-                        collected_messages.append(msg_data.get("msg", {}))
-
-            ws_manager.send({"op": "unsubscribe", "topic": topic})
-
-        return {
+            got, errors = ws_manager.collect(
+                {topic: msg_type}, duration, max_messages, queue_length, throttle_rate_ms
+            )
+        messages, last_image = [], None
+        for _, _, raw in got:
+            msg, jpeg = _split_image(raw, max_array_len)
+            messages.append(msg)
+            last_image = jpeg or last_image
+        result = {
             "topic": topic,
-            "collected_count": len(collected_messages),
-            "messages": collected_messages,
-            "status_errors": status_errors,
+            "collected_count": len(messages),
+            "messages": messages,
+            "status_errors": errors,
         }
+        if len(got) > 1 and got[-1][0] > got[0][0]:
+            result["rate_hz"] = round((len(got) - 1) / (got[-1][0] - got[0][0]), 2)
+        return _with_images(result, [last_image] if last_image else [])
 
     @mcp.tool(
         description=(
-            "Publish a sequence of messages with delays.\n"
-            "Each message is published once; the robot holds that velocity for the given duration.\n"
-            "For angular motion: duration = (angle_deg * π/180) / angular_velocity_rad_s.\n"
-            "Example — rotate 90° at 1.0 rad/s: duration = (90 * π/180) / 1.0 = 1.571s.\n"
-            "Always send a zero-velocity message as the final entry to stop the robot.\n"
-            "Prefer turn_by_angle / move_by_distance when only rotating or translating — "
-            "they compute duration automatically and stop the robot.\n"
-            "Example:\n"
-            "publish_for_durations(topic='/cmd_vel', msg_type='geometry_msgs/msg/TwistStamped', "
-            "messages=[{'linear': {'x': 1.0}}, {'linear': {'x': 0.0}}], durations=[1, 0])"
+            "Publish a sequence of messages, each followed by its duration in seconds.\n"
+            "rate_hz=0 (default) publishes each message once and then waits. rate_hz>0 re-publishes "
+            "it at that rate for its duration: use rate_hz=10 for velocity commands, since base "
+            "controllers stop when cmd_vel is not refreshed. End with a zero-velocity message.\n"
+            "Prefer turn_by_angle / move_by_distance for a pure rotation or straight line: they "
+            "compute the duration and stop the robot.\n"
+            "Example - arc for 2 s, then stop:\n"
+            "publish_for_durations(topic='/cmd_vel', msg_type='geometry_msgs/msg/Twist', "
+            "messages=[{'linear': {'x': 0.5}, 'angular': {'z': 0.5}}, {'linear': {'x': 0.0}}], "
+            "durations=[2, 0], rate_hz=10)"
         ),
-        annotations=ToolAnnotations(
-            title="Publish for Durations",
-            destructiveHint=True,
-        ),
+        annotations=ToolAnnotations(title="Publish for Durations", destructiveHint=True),
     )
     def publish_for_durations(
-        topic: str = "",
-        msg_type: str = "",
-        messages: list[dict] | None = None,
-        durations: list[float] | None = None,
+        topic: str,
+        msg_type: str,
+        messages: list[dict],
+        durations: list[Seconds],
+        rate_hz: Annotated[float, Field(ge=0, le=100)] = 0,
     ) -> dict:
-        messages = list(messages or [])
-        durations = list(durations or [])
-
-        if not topic or not msg_type:
-            return {"error": "Missing required arguments: topic and msg_type must be provided."}
-
-        if not messages and not durations:
-            return {
-                "success": True,
-                "published_count": 0,
-                "total_messages": 0,
-                "topic": topic,
-                "msg_type": msg_type,
-                "errors": [],
-            }
-
         if len(messages) != len(durations):
             return {"error": "messages and durations must have the same length"}
 
-        if any(d < 0 for d in durations):
-            return {"error": "durations must be >= 0"}
-
-        published_count = 0
-        errors = []
-
+        published, ended = 0, False
         with ws_manager:
-            advertise_msg = {"op": "advertise", "topic": topic, "type": msg_type}
-            send_error = ws_manager.send(advertise_msg)
-            if send_error:
-                return {"error": f"Failed to advertise topic: {send_error}"}
-
+            if problem := ws_manager.publish_problem(topic, msg_type, messages):
+                return {"error": problem}
+            if err := ws_manager.send({"op": "advertise", "topic": topic, "type": msg_type}):
+                return {"error": f"Failed to advertise topic: {err}"}
             try:
-                for i, (msg, delay) in enumerate(zip(messages, durations)):
-                    publish_msg = {"op": "publish", "topic": topic, "msg": msg}
-
-                    send_error = ws_manager.send(publish_msg)
-                    if send_error:
-                        errors.append(f"Message {i + 1}: {send_error}")
-                        continue
-
-                    response = ws_manager.receive(timeout=1.0)
-                    status_err = _parse_status_error(response)
-                    if status_err:
-                        errors.append(f"Message {i + 1}: {status_err}")
-                        continue
-
-                    published_count += 1
-                    if delay:
-                        time.sleep(delay)
-
+                for msg, duration in zip(messages, durations):
+                    end = time.monotonic() + duration
+                    while True:
+                        if ws_manager.stopped():
+                            return {"error": _STOPPED, "published_count": published}
+                        if err := ws_manager.send({"op": "publish", "topic": topic, "msg": msg}):
+                            return {"error": f"Failed to publish message {published + 1}: {err}"}
+                        published += 1
+                        remaining = end - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        if ws_manager.sleep(min(1 / rate_hz, remaining) if rate_hz else remaining):
+                            return {"error": _STOPPED, "published_count": published}
+                        if not rate_hz:
+                            break
+                errors = ws_manager.status_errors()
+                ended = True
             finally:
+                # Cut short on a velocity topic, the last velocity sent must not stand.
+                if not ended and "Twist" in msg_type:
+                    ws_manager.send(
+                        {"op": "publish", "topic": topic, "msg": _wrap_twist(msg_type, _TWIST_STOP)}
+                    )
                 ws_manager.send({"op": "unadvertise", "topic": topic})
 
-        return {
-            "success": True,
-            "published_count": published_count,
-            "total_messages": len(messages),
-            "topic": topic,
-            "msg_type": msg_type,
-            "errors": errors,
-        }
+        return {"success": not errors, "published_count": published, "errors": errors}
 
     @mcp.tool(
         description=(
-            "Rotate a robot by a specified angle. "
-            "Calculates duration = |angle_deg| * π/180 / angular_velocity automatically.\n"
+            "Rotate a robot in place by angle_deg degrees at angular_velocity rad/s, then stop.\n"
             "Positive angle = counterclockwise (left), negative = clockwise (right).\n"
-            "Sends a stop command after the rotation completes.\n"
-            "Turtlesim (namespaced): cmd_vel_topic='/ts1/turtle1/cmd_vel', msg_type='geometry_msgs/Twist'\n"
-            "Example — spin 144° clockwise at 1.0 rad/s on Turtlesim:\n"
+            "Open loop: the velocity is held for |angle| / angular_velocity seconds, so the angle "
+            "reached depends on the robot following the command; check the pose or odometry after.\n"
+            "Example - 144 degrees clockwise at 1.0 rad/s on turtlesim:\n"
             "turn_by_angle(cmd_vel_topic='/ts1/turtle1/cmd_vel', msg_type='geometry_msgs/Twist', "
             "angle_deg=-144.0)"
         ),
-        annotations=ToolAnnotations(
-            title="Turn by Angle",
-            destructiveHint=True,
-        ),
+        annotations=ToolAnnotations(title="Turn by Angle", destructiveHint=True),
     )
     def turn_by_angle(
-        cmd_vel_topic: str = "",
-        msg_type: str = "",
-        angle_deg: float = 0.0,
-        angular_velocity: float = 1.0,
+        cmd_vel_topic: str,
+        msg_type: str,
+        angle_deg: float,
+        angular_velocity: Annotated[float, Field(gt=0)] = 1.0,
     ) -> dict:
-        if not cmd_vel_topic or not msg_type:
-            return {"error": "cmd_vel_topic and msg_type are required"}
-        if angular_velocity <= 0:
-            return {"error": "angular_velocity must be > 0"}
-
-        angle_rad = angle_deg * math.pi / 180.0
+        angle_rad = math.radians(angle_deg)
         duration = abs(angle_rad) / angular_velocity
-        angular_z = math.copysign(angular_velocity, angle_rad)
+        twist = {"angular": {"z": math.copysign(angular_velocity, angle_rad)}}
 
         with ws_manager:
-            error = _publish_motion(
-                cmd_vel_topic, msg_type, {"angular": {"z": angular_z}}, duration
-            )
-            if error:
+            if error := _publish_motion({cmd_vel_topic: (msg_type, twist)}, duration):
                 return {"error": error}
 
         return {
             "success": True,
             "angle_deg": angle_deg,
-            "angle_rad": round(angle_rad, 4),
             "angular_velocity": angular_velocity,
             "duration_s": round(duration, 4),
         }
 
     @mcp.tool(
         description=(
-            "Move a robot forward or backward by a specified distance. "
-            "Calculates duration = |distance_m| / linear_velocity automatically.\n"
+            "Drive a robot straight by distance_m metres at linear_velocity m/s, then stop.\n"
             "Positive distance = forward, negative = backward.\n"
-            "Sends a stop command after the movement completes.\n"
-            "Turtlesim (namespaced): cmd_vel_topic='/ts1/turtle1/cmd_vel', msg_type='geometry_msgs/Twist'\n"
-            "Example — move forward 1 metre at 0.5 m/s on Turtlesim:\n"
+            "Open loop: the velocity is held for |distance| / linear_velocity seconds, so the "
+            "distance covered depends on the robot following the command; check the pose or "
+            "odometry after.\n"
+            "Example - forward 1 metre at 0.5 m/s on turtlesim:\n"
             "move_by_distance(cmd_vel_topic='/ts1/turtle1/cmd_vel', msg_type='geometry_msgs/Twist', "
             "distance_m=1.0)"
         ),
-        annotations=ToolAnnotations(
-            title="Move by Distance",
-            destructiveHint=True,
-        ),
+        annotations=ToolAnnotations(title="Move by Distance", destructiveHint=True),
     )
     def move_by_distance(
-        cmd_vel_topic: str = "",
-        msg_type: str = "",
-        distance_m: float = 0.0,
-        linear_velocity: float = 0.5,
+        cmd_vel_topic: str,
+        msg_type: str,
+        distance_m: float,
+        linear_velocity: Annotated[float, Field(gt=0)] = 0.5,
     ) -> dict:
-        if not cmd_vel_topic or not msg_type:
-            return {"error": "cmd_vel_topic and msg_type are required"}
-        if linear_velocity <= 0:
-            return {"error": "linear_velocity must be > 0"}
-
         duration = abs(distance_m) / linear_velocity
-        linear_x = math.copysign(linear_velocity, distance_m)
+        twist = {"linear": {"x": math.copysign(linear_velocity, distance_m)}}
 
         with ws_manager:
-            error = _publish_motion(cmd_vel_topic, msg_type, {"linear": {"x": linear_x}}, duration)
-            if error:
+            if error := _publish_motion({cmd_vel_topic: (msg_type, twist)}, duration):
                 return {"error": error}
 
         return {
@@ -640,118 +487,126 @@ def register_topic_tools(
 
     @mcp.tool(
         description=(
-            "Move multiple robots simultaneously by publishing to all their cmd_vel topics "
-            "within a single connection. All robots start and stop at the same time.\n"
-            "Each entry in robots requires: cmd_vel_topic, msg_type, and at least one of linear_x or angular_z.\n"
-            "Use get_connected_robots() first to discover topics and message types.\n"
-            "Turtlesim (namespaced): msg_type='geometry_msgs/Twist'\n"
-            "Example — move all three turtlesim instances forward for 2 seconds:\n"
+            "Move several robots at once for `duration` seconds, then stop them all.\n"
+            "Each entry in robots needs cmd_vel_topic and msg_type, plus linear_x (m/s) and/or "
+            "angular_z (rad/s). get_connected_robots() lists the topics and types.\n"
+            "Example - three turtlesim instances forward for 2 seconds:\n"
             "move_robots(robots=["
             "{'cmd_vel_topic': '/ts1/turtle1/cmd_vel', 'msg_type': 'geometry_msgs/Twist', 'linear_x': 1.0}, "
             "{'cmd_vel_topic': '/ts2/turtle1/cmd_vel', 'msg_type': 'geometry_msgs/Twist', 'linear_x': 1.0}, "
             "{'cmd_vel_topic': '/ts3/turtle1/cmd_vel', 'msg_type': 'geometry_msgs/Twist', 'linear_x': 1.0}"
             "], duration=2.0)"
         ),
-        annotations=ToolAnnotations(
-            title="Move Robots",
-            destructiveHint=True,
-        ),
+        annotations=ToolAnnotations(title="Move Robots", destructiveHint=True),
     )
-    def move_robots(robots: list[dict] | None = None, duration: float = 2.0) -> dict:
-        robots = list(robots or [])
-
+    def move_robots(robots: list[dict], duration: Seconds = 2.0) -> dict:
         if not robots:
             return {"error": "robots list cannot be empty"}
 
-        duration, err = _validate_nonneg_float(duration, "duration")
-        if err:
-            return err
-
-        prepared = []
+        topics: dict[str, tuple[str, dict]] = {}
         for i, robot in enumerate(robots):
             topic = str(robot.get("cmd_vel_topic", "")).strip()
             msg_type = str(robot.get("msg_type", "")).strip()
             if not topic or not msg_type:
                 return {"error": f"Robot {i}: cmd_vel_topic and msg_type are required"}
             try:
-                linear_x = float(robot.get("linear_x", 0.0))
-                angular_z = float(robot.get("angular_z", 0.0))
+                twist = {
+                    "linear": {"x": float(robot.get("linear_x", 0.0))},
+                    "angular": {"z": float(robot.get("angular_z", 0.0))},
+                }
             except (ValueError, TypeError):
                 return {"error": f"Robot {i}: linear_x and angular_z must be numbers"}
-
-            base_vel = {"linear": {"x": linear_x}, "angular": {"z": angular_z}}
-            prepared.append(
-                {
-                    "topic": topic,
-                    "msg_type": msg_type,
-                    "vel_msg": _wrap_twist(msg_type, base_vel),
-                    "stop_msg": _wrap_twist(msg_type, _TWIST_STOP),
-                }
-            )
+            topics[topic] = (msg_type, twist)
 
         with ws_manager:
-            for r in prepared:
-                send_error = ws_manager.send(
-                    {"op": "advertise", "topic": r["topic"], "type": r["msg_type"]}
-                )
-                if send_error:
-                    return {"error": f"Failed to advertise {r['topic']}: {send_error}"}
-            try:
-                for r in prepared:
-                    ws_manager.send({"op": "publish", "topic": r["topic"], "msg": r["vel_msg"]})
-                time.sleep(duration)
-                for r in prepared:
-                    ws_manager.send({"op": "publish", "topic": r["topic"], "msg": r["stop_msg"]})
-            finally:
-                for r in prepared:
-                    ws_manager.send({"op": "unadvertise", "topic": r["topic"]})
+            if error := _publish_motion(topics, duration):
+                return {"error": error}
 
-        return {
-            "success": True,
-            "robots_moved": len(prepared),
-            "duration_s": duration,
-            "topics": [r["topic"] for r in prepared],
-        }
+        return {"success": True, "duration_s": duration, "topics": list(topics)}
+
+    @mcp.tool(
+        description=(
+            "Stop every robot now: ends any motion tool still running (turn_by_angle, "
+            "move_by_distance, move_robots, publish_for_durations), cancels the action goals "
+            "send_action_goal sent that have not finished, and publishes a zero velocity to every "
+            "Twist topic whose name starts with cmd_vel. Answers while another tool is running; "
+            "a motion tool waiting its turn does not start.\n"
+            "Example:\nstop_robots()"
+        ),
+        annotations=ToolAnnotations(title="Stop Robots", destructiveHint=True, idempotentHint=True),
+    )
+    async def stop_robots() -> dict:
+        # async, so it does not queue behind the motion it is meant to end, and on its own
+        # socket, so it does not interleave with that motion's messages.
+        ws_manager.stop_count += 1
+        cancelled, unattended = [], []
+        for goal_id, goal in list(ws_manager.running_goals.items()):
+            try:
+                goal["ws"].send(
+                    json.dumps(
+                        {"op": "cancel_action_goal", "id": goal_id, "action": goal["action"]}
+                    )
+                )
+                cancelled.append(goal_id)
+            except Exception:
+                pass
+            # A goal send_action_goal is still waiting on is closed by that call when the
+            # cancelled result arrives; one it left running has no reader, so it ends here.
+            if not goal["attended"] and ws_manager.running_goals.pop(goal_id, None):
+                unattended.append(goal["ws"])
+
+        def zero_all() -> list[str]:
+            ws = None
+            try:
+                ws = ws_manager.open()
+                ws.send(json.dumps({"op": "call_service", "service": "/rosapi/topics", "args": {}}))
+                values = json.loads(ws.recv()).get("values") or {}
+                stopped = []
+                for topic, msg_type in zip(values.get("topics", []), values.get("types", [])):
+                    if not is_velocity_topic(topic, msg_type):
+                        continue
+                    stop = json.dumps(
+                        {"op": "publish", "topic": topic, "msg": _wrap_twist(msg_type, _TWIST_STOP)}
+                    )
+                    ws.send(json.dumps({"op": "advertise", "topic": topic, "type": msg_type}))
+                    for _ in range(3):
+                        ws.send(stop)
+                    stopped.append(topic)
+                time.sleep(0.2)  # let rosbridge publish, and the cancels go out, before closing
+                return stopped
+            finally:
+                if ws:
+                    ws.close()
+                for goal_ws in unattended:
+                    goal_ws.close()
+
+        try:
+            stopped = await asyncio.to_thread(zero_all)
+        except Exception as e:
+            return {"error": f"Could not reach rosbridge to send the stop: {e}"}
+        return {"stopped_topics": stopped, "cancelled_goals": cancelled}
 
     @mcp.tool(
         description=(
             "Publish a single message to a ROS topic.\n"
             "Example:\n"
-            "publish_once(topic='/cmd_vel', msg_type='geometry_msgs/msg/TwistStamped', msg={'linear': {'x': 1.0}})"
+            "publish_once(topic='/chatter', msg_type='std_msgs/msg/String', msg={'data': 'hello'})"
         ),
-        annotations=ToolAnnotations(
-            title="Publish Once",
-            destructiveHint=True,
-        ),
+        annotations=ToolAnnotations(title="Publish Once", destructiveHint=True),
     )
-    def publish_once(topic: str = "", msg_type: str = "", msg: dict | None = None) -> dict:
-        msg = dict(msg or {})
-
-        if not topic or not topic.strip():
-            return {"error": "topic is required and cannot be empty"}
-        if not msg_type or not msg_type.strip():
-            return {"error": "msg_type is required and cannot be empty"}
-        if not msg:
-            return {"error": "msg cannot be empty"}
-
+    def publish_once(topic: str, msg_type: str, msg: dict) -> dict:
         with ws_manager:
-            send_error = ws_manager.send({"op": "advertise", "topic": topic, "type": msg_type})
-            if send_error:
-                return {"error": f"Failed to advertise topic: {send_error}"}
-
-            status_err = _parse_status_error(ws_manager.receive(timeout=1.0))
-            if status_err:
-                return {"error": f"Advertise failed: {status_err}"}
-
+            if problem := ws_manager.publish_problem(topic, msg_type, [msg]):
+                return {"error": problem}
+            if err := ws_manager.send({"op": "advertise", "topic": topic, "type": msg_type}):
+                return {"error": f"Failed to advertise topic: {err}"}
             try:
-                send_error = ws_manager.send({"op": "publish", "topic": topic, "msg": msg})
-                if send_error:
-                    return {"error": f"Failed to publish message: {send_error}"}
-
-                status_err = _parse_status_error(ws_manager.receive(timeout=1.0))
-                if status_err:
-                    return {"error": f"Publish failed: {status_err}"}
+                if err := ws_manager.send({"op": "publish", "topic": topic, "msg": msg}):
+                    return {"error": f"Failed to publish message: {err}"}
+                errors = ws_manager.status_errors()
             finally:
                 ws_manager.send({"op": "unadvertise", "topic": topic})
 
+        if errors:
+            return {"error": f"Publish failed: {'; '.join(errors)}"}
         return {"success": True}

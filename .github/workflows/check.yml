@@ -26,13 +26,18 @@ jobs:
         run: ruff check .
 
       # The repo declares a ruff format style in pyproject.toml; without this
-      # gate the declaration drifts from the tree (9 files had drifted by the
-      # time it was first run).
+      # gate the declaration drifts from the tree.
       - name: Format
         run: ruff format --check .
 
       - name: Smoke test
         run: bash test/smoke-makefile.sh
+
+      # Against a fake rosbridge (test/conftest.py), so no ROS is needed.
+      - name: Tests
+        run: |
+          pip install uv
+          uv run --extra dev pytest test -q
 
   dashboard:
     runs-on: ubuntu-24.04-arm

@@ -11,17 +11,19 @@ authors = [
 
 
 dependencies = [
-    "fastmcp>=2.11.3",
+    "fastmcp>=2.11.3,<3",  # 3.x moved fastmcp.tools.tool; an unpinned install breaks on import
     "jsonschema>=4.25.1",
     "mcp[cli]>=1.13.0",
-    "opencv-python>=4.11.0.86",
+    "numpy>=1.26",
     "pillow>=11.3.0",
+    "pyyaml>=6",
     "websocket-client>=1.8.0",
     "websockets>=12",  # --transport relay
 ]
 
 [project.optional-dependencies]
 dev = [
+    "pytest",
     "ruff",
 ]
 
@@ -37,9 +39,8 @@ include-package-data = true
 package-dir = {"" = "src"}
 packages = ["ros_mcp", "ros_mcp.tools", "ros_mcp.utils"]
 
-[tool.setuptools.data-files]
-"." = ["server.json"]
-"robots" = ["robots/*.yaml"]
+[tool.setuptools.package-data]
+ros_mcp = ["robots/*.yaml"]
 
 [tool.ruff]
 line-length = 100
@@ -57,7 +58,3 @@ quote-style = "double"
 indent-style = "space"
 skip-magic-trailing-comma = false
 docstring-code-format = true
-
-# MCP Registry validation - required for PyPI package verification
-[tool.mcp]
-name = "io.github.jonasneves/ros-mcp"

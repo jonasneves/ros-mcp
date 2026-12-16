@@ -1,5 +1,5 @@
 x-turtlesim: &turtlesim
-  image: ghcr.io/ros-mcp/ros-mcp/turtlesim:latest
+  image: ghcr.io/jonasneves/ros-mcp/turtlesim:latest
   build:
     context: .
     dockerfile: Dockerfile.turtlesim
@@ -29,7 +29,7 @@ services:
     command: ["ros2", "launch", "/ros2_ws/launch/launch_rosbridge.launch.py"]
 
   ros-mcp:
-    image: ghcr.io/ros-mcp/ros-mcp/ros-mcp:latest
+    image: ghcr.io/jonasneves/ros-mcp/ros-mcp:latest
     build:
       context: ..
       dockerfile: docker/Dockerfile.mcp

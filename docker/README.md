@@ -28,14 +28,6 @@ docker compose -f docker/docker-compose.yml up
 | Turtlesim ts2 | `http://localhost:8081/vnc.html` | Browser display |
 | Turtlesim ts3 | `http://localhost:8082/vnc.html` | Browser display |
 
-## Topics
-
-| Instance | cmd_vel topic | Message type |
-|---|---|---|
-| ts1 | `/ts1/turtle1/cmd_vel` | `geometry_msgs/Twist` |
-| ts2 | `/ts2/turtle1/cmd_vel` | `geometry_msgs/Twist` |
-| ts3 | `/ts3/turtle1/cmd_vel` | `geometry_msgs/Twist` |
-
 ## Build images locally
 
 ```bash

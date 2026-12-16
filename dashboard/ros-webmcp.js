@@ -14,7 +14,10 @@ const state = {
   nodes: [],
   services: [],
   selected: null,         // { kind: "topic"|"node"|"service", name: string }
-  watching: null,         // active ROSLIB.Topic subscription for watch mode
+  watching: null,         // { unsubscribe } of the open topic's live view
+  driving: null,          // { rosTopic, msgType, timer } while the drive pad holds a velocity
+  stopCount: 0,           // bumped by Stop; a held motion that sees it change ends
+  motionStops: new Set(), // one zero-velocity publisher per tool motion in progress
   filter: "",             // sidebar substring filter
   publishHistory: {},     // topic -> string[] (max 10, newest first)
   continuousPublish: null,// { timer, rosTopic } | null
@@ -115,7 +118,14 @@ function cancelReconnect() {
 
 // ── Connection ────────────────────────────────────────────────────────────────
 
+// Stop is offered whenever something here can move a robot: this page's rosbridge
+// connection, or the Python server whose tools the chat and WebMCP are using.
+function updateStopBtn() {
+  document.getElementById("stop-btn").hidden = !(state.connected || mcpClient.connected);
+}
+
 function updateConnectBtn(connected) {
+  updateStopBtn();
   const btn = document.getElementById("connect-btn");
   btn.textContent = connected ? "Disconnect" : "Connect";
   btn.classList.toggle("btn-primary", !connected);
@@ -170,6 +180,8 @@ function connect(url) {
 
   ros.on("close", () => {
     state.connected = false;
+    if (state.driving) { clearInterval(state.driving.timer); state.driving = null; }
+    stopContinuousPublish();
     updateStatusDot(false, false);
     updateConnectBtn(false);
     state.topics = [];
@@ -405,18 +417,16 @@ function renderTopicPanel(topic) {
       <div class="detail-type">${escHtml(msgType)}</div>
     </div>
 
-    <div>
-      <div class="section-label">Last message</div>
-      <div class="data-card empty" id="last-msg">No data yet</div>
-    </div>
+    ${isTwistType(msgType) ? drivePadHtml() : ""}
 
-    <div class="controls-row">
-      <button class="btn btn-sm" id="btn-subscribe-once">Subscribe once</button>
-      <button class="btn btn-sm" id="btn-watch">Watch</button>
-      <button class="btn btn-sm" id="btn-stop-watch" style="display:none">Stop</button>
-      <span class="watch-indicator" id="watch-indicator" style="display:none">
-        <span class="watch-dot"></span> Watching
-      </span>
+    <div>
+      <div class="section-label live-label">
+        <span>Live</span>
+        <span class="live-rate" id="live-rate"></span>
+        <button class="btn btn-sm" id="btn-pause">Pause</button>
+      </div>
+      <canvas class="image-view" id="image-view" role="img" aria-label="Latest image on this topic" hidden></canvas>
+      <div class="data-card empty" id="last-msg" aria-live="off">Waiting for a message…</div>
     </div>
 
     <div class="divider-label">Publish</div>
@@ -445,13 +455,11 @@ function renderTopicPanel(topic) {
     </div>
   `;
 
-  document.getElementById("btn-subscribe-once").addEventListener("click", () =>
-    doSubscribeOnce(topic, msgType)
-  );
-  document.getElementById("btn-watch").addEventListener("click", () =>
-    startWatching(topic, msgType)
-  );
-  document.getElementById("btn-stop-watch").addEventListener("click", stopWatching);
+  document.getElementById("btn-pause").addEventListener("click", () => {
+    if (state.watching) stopWatching(); else startWatching(topic, msgType);
+  });
+  if (isTwistType(msgType)) initDrivePad(topic, msgType);
+  startWatching(topic, msgType);
   document.getElementById("btn-publish").addEventListener("click", () =>
     doPublish(topic, msgType)
   );
@@ -552,54 +560,241 @@ function stopContinuousPublish() {
 
 // ── Subscribe / watch ─────────────────────────────────────────────────────────
 
-async function doSubscribeOnce(topic, msgType) {
-  const btn = document.getElementById("btn-subscribe-once");
-  btn.disabled = true;
-  btn.textContent = "Waiting…";
-  try {
-    const msg = await subscribeOnce(topic, msgType, 5000);
-    showMsgCard(msg);
-    toast("Message received", "ok");
-  } catch (err) {
-    toast(String(err), "error");
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "Subscribe once"; }
-  }
+// Types whose messages are too large to take at full rate: rosbridge sends at most one
+// every throttleMs, so a rate at that ceiling is shown as "or more".
+const HEAVY_TYPES = /(Image|PointCloud2?|LaserScan|OccupancyGrid|Costmap)$/;
+const throttleMs = msgType => /(PointCloud2?|OccupancyGrid|Costmap)$/.test(msgType) ? 1000 : 200;
+
+function isTwistType(msgType) {
+  return /geometry_msgs\/(msg\/)?Twist(Stamped)?$/.test(msgType);
 }
 
 function startWatching(topic, msgType) {
   stopWatching();
-  const rosTopic = new ROSLIB.Topic({ ros: state.ros, name: topic, messageType: msgType });
-  rosTopic.subscribe(msg => showMsgCard(msg));
-  state.watching = rosTopic;
-
-  const btnWatch = document.getElementById("btn-watch");
-  const btnStop = document.getElementById("btn-stop-watch");
-  const indicator = document.getElementById("watch-indicator");
-  if (btnWatch) btnWatch.style.display = "none";
-  if (btnStop) btnStop.style.display = "";
-  if (indicator) indicator.style.display = "";
+  const heavy = HEAVY_TYPES.test(msgType);
+  const throttle = throttleMs(msgType);
+  const rosTopic = new ROSLIB.Topic({
+    ros: state.ros, name: topic, messageType: msgType,
+    queue_length: 1, throttle_rate: heavy ? throttle : 0,
+  });
+  let latest = null, arrivals = [], frame = 0;
+  rosTopic.subscribe(msg => {
+    latest = msg;
+    arrivals.push(performance.now());
+    // One paint per frame however fast the topic is.
+    frame ||= requestAnimationFrame(() => { frame = 0; showMsgCard(latest); });
+  });
+  const rateTimer = setInterval(() => {
+    const now = performance.now();
+    arrivals = arrivals.filter(t => now - t < 2000);
+    const el = document.getElementById("live-rate");
+    if (!el) return;
+    const hz = arrivals.length > 1 ? (arrivals.length - 1) / ((arrivals.at(-1) - arrivals[0]) / 1000) : 0;
+    el.textContent = arrivals.length === 0 ? "no messages"
+      : arrivals.length === 1 ? "under 1 Hz"
+      : heavy && hz > 900 / throttle ? `${1000 / throttle} Hz or more (throttled)`
+      : `${hz >= 10 ? hz.toFixed(0) : hz.toFixed(1)} Hz`;
+  }, 500);
+  state.watching = { unsubscribe: () => { rosTopic.unsubscribe(); clearInterval(rateTimer); cancelAnimationFrame(frame); } };
+  setPauseButton(false);
 }
 
 function stopWatching() {
   stopContinuousPublish();
+  stopDriving();
   if (state.watching) {
     state.watching.unsubscribe();
     state.watching = null;
   }
-  const btnWatch = document.getElementById("btn-watch");
-  const btnStop = document.getElementById("btn-stop-watch");
-  const indicator = document.getElementById("watch-indicator");
-  if (btnWatch) btnWatch.style.display = "";
-  if (btnStop) btnStop.style.display = "none";
-  if (indicator) indicator.style.display = "none";
+  setPauseButton(true);
+}
+
+function setPauseButton(paused) {
+  const btn = document.getElementById("btn-pause");
+  if (!btn) return;
+  btn.textContent = paused ? "Resume" : "Pause";
+  const rate = document.getElementById("live-rate");
+  if (rate && paused) rate.textContent = "paused";
+}
+
+// Arrays past this many items are shown as their head and a count: a lidar scan or a
+// map would otherwise fill the card with numbers.
+const MAX_SHOWN_ITEMS = 24;
+
+function abridge(value) {
+  if (Array.isArray(value)) {
+    const head = value.slice(0, MAX_SHOWN_ITEMS).map(abridge);
+    return value.length > MAX_SHOWN_ITEMS ? [...head, `… ${value.length - MAX_SHOWN_ITEMS} more`] : head;
+  }
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, abridge(v)]));
+  }
+  if (typeof value === "string" && value.length > 200) return `${value.slice(0, 80)}… (${value.length} chars)`;
+  return value;
 }
 
 function showMsgCard(msg) {
   const card = document.getElementById("last-msg");
   if (!card) return;
   card.className = "data-card";
-  card.textContent = JSON.stringify(msg, null, 2);
+  const pictured = drawImageMsg(msg);
+  card.textContent = JSON.stringify(abridge(pictured ? { ...msg, data: undefined } : msg), null, 2);
+}
+
+// sensor_msgs/Image (8-bit colour or mono) and CompressedImage drawn into #image-view.
+// Returns false for anything else, and the message is then shown as JSON only.
+const IMAGE_CHANNELS = { rgb8: [0, 1, 2], bgr8: [2, 1, 0], rgba8: [0, 1, 2], bgra8: [2, 1, 0], mono8: [0, 0, 0], "8uc1": [0, 0, 0] };
+
+function drawImageMsg(msg) {
+  const canvas = document.getElementById("image-view");
+  if (!canvas || typeof msg?.data !== "string") return false;
+  if (typeof msg.format === "string" && /jpe?g|png/i.test(msg.format) && !/compressedDepth/i.test(msg.format)) {
+    const img = new Image();
+    img.onerror = () => { canvas.hidden = true; };
+    img.onload = () => {
+      canvas.width = img.width; canvas.height = img.height;
+      canvas.getContext("2d").drawImage(img, 0, 0);
+      canvas.hidden = false;
+    };
+    img.src = `data:image/${/png/i.test(msg.format) ? "png" : "jpeg"};base64,${msg.data}`;
+    return true;
+  }
+  const order = IMAGE_CHANNELS[String(msg.encoding).toLowerCase()];
+  if (!order || !msg.width || !msg.height) return false;
+  const bytes = Uint8Array.from(atob(msg.data), c => c.charCodeAt(0));
+  const pixel = msg.step / msg.width;
+  const out = new ImageData(msg.width, msg.height);
+  for (let y = 0; y < msg.height; y++) {
+    for (let x = 0; x < msg.width; x++) {
+      const i = y * msg.step + x * pixel, o = (y * msg.width + x) * 4;
+      out.data[o] = bytes[i + order[0]]; out.data[o + 1] = bytes[i + order[1]]; out.data[o + 2] = bytes[i + order[2]];
+      out.data[o + 3] = 255;
+    }
+  }
+  canvas.width = msg.width; canvas.height = msg.height;
+  canvas.getContext("2d").putImageData(out, 0, 0);
+  canvas.hidden = false;
+  return true;
+}
+
+// ── Drive pad ─────────────────────────────────────────────────────────────────
+// Hold a direction to drive: the velocity is re-sent every CMD_VEL_PERIOD_MS while the
+// button or key is down and a zero velocity is sent on release, on blur and on Stop.
+
+const DRIVE_KEYS = {
+  ArrowUp: [1, 0], ArrowDown: [-1, 0], ArrowLeft: [0, 1], ArrowRight: [0, -1],
+  w: [1, 0], s: [-1, 0], a: [0, 1], d: [0, -1],
+};
+
+function drivePadHtml() {
+  const key = (dir, label, name) =>
+    `<button class="btn drive-key" data-dir="${dir}" aria-label="${name}">${label}</button>`;
+  return `
+    <div class="section-label">Drive</div>
+    <div class="drive" id="drive-pad" role="group" tabindex="0" aria-label="Drive pad: hold an arrow key or W A S D">
+      <div class="drive-keys">
+        ${key("1,0", "↑", "Forward")}
+        <div class="drive-row">${key("0,1", "←", "Turn left")}${key("-1,0", "↓", "Backward")}${key("0,-1", "→", "Turn right")}</div>
+      </div>
+      <div class="drive-speeds">
+        <label class="input-label" for="drive-linear">Linear</label>
+        <input type="number" class="input-field hz-input" id="drive-linear" value="0.5" min="0" step="0.1"><span class="repeat-unit">m/s</span>
+        <label class="input-label" for="drive-angular">Angular</label>
+        <input type="number" class="input-field hz-input" id="drive-angular" value="1.0" min="0" step="0.1"><span class="repeat-unit">rad/s</span>
+      </div>
+      <div class="drive-hint">Hold a button, or click here and hold an arrow key or W A S D.</div>
+    </div>`;
+}
+
+function initDrivePad(topic, msgType) {
+  const pad = document.getElementById("drive-pad");
+  const drive = ([lin, ang]) => startDriving(topic, msgType,
+    lin * (parseFloat(document.getElementById("drive-linear").value) || 0),
+    ang * (parseFloat(document.getElementById("drive-angular").value) || 0));
+  pad.querySelectorAll(".drive-key").forEach(btn => {
+    const dir = btn.dataset.dir.split(",").map(Number);
+    let byKey = false;
+    btn.addEventListener("pointerdown", e => {
+      if (e.button !== 0) return;
+      btn.setPointerCapture(e.pointerId);
+      drive(dir);
+    });
+    for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) btn.addEventListener(ev, stopDriving);
+    // Space or Enter on a focused button drives for as long as the key is held.
+    btn.addEventListener("keydown", e => {
+      if (e.key !== " " && e.key !== "Enter") return;
+      e.preventDefault();
+      byKey = true;
+      if (!e.repeat) drive(dir);
+    });
+    btn.addEventListener("keyup", e => {
+      if (e.key !== " " && e.key !== "Enter") return;
+      stopDriving();
+      setTimeout(() => { byKey = false; }, 0);  // after the click this keyup may fire
+    });
+    // A click with no pointer and no key behind it comes from assistive technology,
+    // which cannot hold a button: it drives for half a second.
+    btn.addEventListener("click", e => {
+      if (e.detail === 0 && !byKey) { drive(dir); setTimeout(stopDriving, 500); }
+      byKey = false;
+    });
+  });
+  pad.addEventListener("keydown", e => {
+    const dir = DRIVE_KEYS[e.key.length === 1 ? e.key.toLowerCase() : e.key];
+    if (!dir || e.target.tagName === "INPUT" || e.ctrlKey || e.metaKey || e.altKey) return;
+    e.preventDefault();
+    if (!e.repeat) drive(dir);
+  });
+  // Any key coming up ends the drive: the key that started it can come up under another
+  // name (w, then Shift, gives W), and macOS sends no keyup at all while Command is held.
+  pad.addEventListener("keyup", stopDriving);
+  pad.addEventListener("keydown", e => { if (e.key === "Meta") stopDriving(); });
+  pad.addEventListener("focusout", e => { if (!pad.contains(e.relatedTarget)) stopDriving(); });
+}
+
+function twistMsg(msgType, linearX, angularZ) {
+  const twist = { linear: { x: linearX, y: 0, z: 0 }, angular: { x: 0, y: 0, z: angularZ } };
+  return new ROSLIB.Message(msgType.includes("TwistStamped")
+    ? { header: { stamp: { sec: 0, nanosec: 0 }, frame_id: "" }, twist } : twist);
+}
+
+function startDriving(topic, msgType, linearX, angularZ) {
+  stopDriving();
+  if (!state.ros || !state.connected) return;
+  const rosTopic = new ROSLIB.Topic({ ros: state.ros, name: topic, messageType: msgType });
+  const msg = twistMsg(msgType, linearX, angularZ);
+  rosTopic.publish(msg);
+  state.driving = { rosTopic, msgType, timer: setInterval(() => rosTopic.publish(msg), CMD_VEL_PERIOD_MS) };
+}
+
+function stopDriving() {
+  if (!state.driving) return;
+  const { timer, rosTopic, msgType } = state.driving;
+  state.driving = null;
+  clearInterval(timer);
+  if (state.connected) rosTopic.publish(twistMsg(msgType, 0, 0));
+}
+
+// ── Stop ──────────────────────────────────────────────────────────────────────
+// Ends every motion this page is running (a tool's held velocity, the drive pad, a repeated
+// publish), asks the Python server to do the same when the tools run there, and sends a zero
+// velocity to every Twist topic named cmd_vel.
+
+async function stopAllRobots() {
+  state.stopCount++;
+  stopDriving();
+  stopContinuousPublish();
+  const server = mcpClient.connected
+    ? mcpClient.callTool("stop_robots", {}).then(() => true, () => false) : false;
+  let topics = [];
+  if (state.ros && state.connected) {
+    topics = state.topics.filter(t => /(^|\/)cmd_vel[^/]*$/.test(t) && isTwistType(state.topicTypes[t] || ""));
+    for (const t of topics) {
+      const rosTopic = new ROSLIB.Topic({ ros: state.ros, name: t, messageType: state.topicTypes[t] });
+      for (let i = 0; i < 3; i++) rosTopic.publish(twistMsg(state.topicTypes[t], 0, 0));
+    }
+  }
+  return { stopped: topics, server_stopped: await server };
 }
 
 async function doPublish(topic, msgType) {
@@ -1165,34 +1360,141 @@ async function subscribeForDuration(topic, msgType, durationSec, maxMessages = 1
   return collected;
 }
 
-async function publishForDurations(topic, msgType, messages, durations) {
-  if (!state.ros || !state.connected) throw new Error("Not connected");
-  const rosTopic = new ROSLIB.Topic({ ros: state.ros, name: topic, messageType: msgType });
-  rosTopic.advertise();
-  for (let i = 0; i < messages.length; i++) {
-    rosTopic.publish(new ROSLIB.Message(messages[i]));
-    await sleep((durations[i] || 0) * 1000);
+// Arrays past maxLen items, and strings (rosbridge sends uint8[] as base64) past 4 x maxLen
+// characters, become { length, head }. 0 keeps everything. Mirrors shrink in
+// src/ros_mcp/utils/websocket.py.
+function shrink(value, maxLen) {
+  if (!maxLen) return value;
+  if (Array.isArray(value)) {
+    const head = value.slice(0, maxLen).map(v => shrink(v, maxLen));
+    return value.length > maxLen ? { length: value.length, head } : head;
   }
-  rosTopic.unadvertise();
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, shrink(v, maxLen)]));
+  }
+  if (typeof value === "string" && value.length > 4 * maxLen) {
+    return { length: value.length, head: value.slice(0, maxLen) };
+  }
+  return value;
 }
 
-// Advertise, publish a velocity for `duration`, then always publish a zero-velocity
-// stop before unadvertising. Mirrors _publish_motion in src/ros_mcp/tools/topics.py.
-// The stop lives in `finally` so an aborted or failed motion still leaves the robot
-// stopped — a moving robot is the one failure mode that must not survive an error.
-async function publishMotion(topic, msgType, { linearX = 0, angularZ = 0 }, duration) {
+// Why publishing `messages` as `msgType` on `topic` would fail, or null. ROS 2 rosbridge
+// only logs a wrong type or field name on the robot and tells the client nothing, so
+// without this check such a publish reports success and does nothing. Mirrors
+// publish_problem in src/ros_mcp/utils/websocket.py.
+async function publishProblem(topic, msgType, messages) {
+  const short = t => String(t).replace("/msg/", "/");
+  let existing;
+  try {
+    existing = (await callRosapi("/rosapi/topic_type", "rosapi/TopicType", { topic })).type || "";
+  } catch {
+    return null;  // no rosapi to check against; let rosbridge decide
+  }
+  const details = await callRosapi("/rosapi/message_details", "rosapi/MessageDetails", { type: msgType })
+    .catch(() => ({}));
+  if (existing && short(existing) !== short(msgType)) return `${topic} carries ${existing}, not ${msgType}`;
+  const typedefs = Object.fromEntries((details.typedefs || []).map(t =>
+    [short(t.type), Object.fromEntries(t.fieldnames.map((name, i) => [name, t.fieldtypes[i]]))]));
+  if (!Object.keys(typedefs).length) return `Unknown message type ${msgType}`;
+  const unknown = (value, typeName, path) => {
+    if (Array.isArray(value)) {
+      for (const v of value) { const u = unknown(v, typeName, path); if (u) return u; }
+      return null;
+    }
+    const fields = typedefs[short(typeName)];
+    if (!value || typeof value !== "object" || !fields) return null;
+    for (const [key, sub] of Object.entries(value)) {
+      if (!(key in fields)) return `${typeName} has no field '${path}${key}' (fields: ${Object.keys(fields).join(", ")})`;
+      const u = unknown(sub, fields[key], `${path}${key}.`);
+      if (u) return u;
+    }
+    return null;
+  };
+  for (const m of messages) { const u = unknown(m, msgType, ""); if (u) return u; }
+  return null;
+}
+
+async function checkPublish(topic, msgType, messages) {
   if (!state.ros || !state.connected) throw new Error("Not connected");
-  const stamped = msgType.includes("TwistStamped");
-  const header = { stamp: { sec: 0, nanosec: 0 }, frame_id: "" };
-  const wrap = twist => (stamped ? { header, twist } : twist);
+  const problem = await publishProblem(topic, msgType, messages);
+  if (problem) throw new Error(problem);
+}
+
+// Base controllers drop a velocity that is not refreshed (turtlesim after 1 s, ros2_control's
+// diff_drive_controller after 0.5 s), so a held message is re-sent. Mirrors _hold in
+// src/ros_mcp/tools/topics.py.
+const CMD_VEL_PERIOD_MS = 100;
+
+// `stops` is state.stopCount as the tool call began, so a Stop pressed while the call
+// was still checking its message ends it too.
+async function hold(publishAll, durationMs, periodMs = CMD_VEL_PERIOD_MS, stops = state.stopCount) {
+  const end = performance.now() + durationMs;
+  const check = () => {
+    if (state.stopCount !== stops) throw new Error("Stopped by the operator");
+    if (!state.connected) throw new Error("Lost the connection to rosbridge");
+  };
+  for (;;) {
+    check();
+    publishAll();
+    // Wait one period in short steps, so Stop ends a long wait too.
+    const next = Math.min(performance.now() + periodMs, end);
+    while (performance.now() < next) {
+      await sleep(Math.min(50, Math.max(next - performance.now(), 0)));
+      check();
+    }
+    if (end - performance.now() <= 1) return;
+  }
+}
+
+async function publishForDurations(topic, msgType, messages, durations, rateHz = 0) {
+  const stops = state.stopCount;
+  await checkPublish(topic, msgType, messages);
   const rosTopic = new ROSLIB.Topic({ ros: state.ros, name: topic, messageType: msgType });
   rosTopic.advertise();
+  // Cut short on a velocity topic (Stop, an error, the page closing), the last velocity
+  // sent must not stand.
+  const stopNow = () => { if (isTwistType(msgType)) rosTopic.publish(twistMsg(msgType, 0, 0)); };
+  state.motionStops.add(stopNow);
+  let ended = false;
   try {
-    rosTopic.publish(new ROSLIB.Message(wrap({ linear: { x: linearX }, angular: { z: angularZ } })));
-    await sleep(duration * 1000);
+    for (let i = 0; i < messages.length; i++) {
+      const ms = (durations[i] || 0) * 1000;
+      await hold(() => rosTopic.publish(new ROSLIB.Message(messages[i])), ms, rateHz > 0 ? 1000 / rateHz : ms, stops);
+    }
+    ended = true;
   } finally {
-    rosTopic.publish(new ROSLIB.Message(wrap({ linear: { x: 0 }, angular: { z: 0 } })));
+    state.motionStops.delete(stopNow);
+    if (!ended) stopNow();
     rosTopic.unadvertise();
+  }
+}
+
+// Advertise, hold each robot's velocity for `duration`, then always publish a zero-velocity
+// stop before unadvertising. Mirrors _publish_motion in src/ros_mcp/tools/topics.py.
+// The stop lives in `finally` so an aborted or failed motion still leaves the robots
+// stopped — a moving robot is the one failure mode that must not survive an error.
+// robots: [{ topic, msgType, linearX, angularZ }]
+async function publishMotion(robots, duration) {
+  const stops = state.stopCount;
+  for (const { topic, msgType } of robots) await checkPublish(topic, msgType, []);
+  const header = { stamp: { sec: 0, nanosec: 0 }, frame_id: "" };
+  const prepared = robots.map(({ topic, msgType, linearX = 0, angularZ = 0 }) => {
+    const wrap = twist => new ROSLIB.Message(msgType.includes("TwistStamped") ? { header, twist } : twist);
+    return {
+      rosTopic: new ROSLIB.Topic({ ros: state.ros, name: topic, messageType: msgType }),
+      vel:  wrap({ linear: { x: linearX }, angular: { z: angularZ } }),
+      stop: wrap({ linear: { x: 0 }, angular: { z: 0 } }),
+    };
+  });
+  prepared.forEach(r => r.rosTopic.advertise());
+  const stopNow = () => prepared.forEach(r => r.rosTopic.publish(r.stop));
+  state.motionStops.add(stopNow);  // pagehide calls it: `finally` does not run on a closed page
+  try {
+    await hold(() => prepared.forEach(r => r.rosTopic.publish(r.vel)), duration * 1000, CMD_VEL_PERIOD_MS, stops);
+  } finally {
+    state.motionStops.delete(stopNow);
+    stopNow();
+    prepared.forEach(r => r.rosTopic.unadvertise());
   }
 }
 
@@ -1242,7 +1544,7 @@ class MCPClient {
 
   async connect(url) {
     this.url = url.replace(/\/$/, "");
-    this.reqId = 0; this.connected = false; this.tools = [];
+    this.reqId = 0; this.connected = false; this.tools = []; this.sessionId = null;
     const initResult = await this._request("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
@@ -1267,7 +1569,15 @@ class MCPClient {
     return r;
   }
 
-  disconnect() { this.connected = false; this.tools = []; this.serverInfo = null; }
+  disconnect() { this.connected = false; this.tools = []; this.serverInfo = null; this.sessionId = null; }
+
+  _headers() {
+    return {
+      "Content-Type": "application/json",
+      "Accept": "application/json, text/event-stream",
+      ...(this.sessionId ? { "Mcp-Session-Id": this.sessionId } : {}),
+    };
+  }
 
   async _request(method, params = {}) {
     const id = ++this.reqId;
@@ -1277,10 +1587,12 @@ class MCPClient {
     this._emit({ dir: "out", layer: "mcp-http", method, body, ts: t0 });
     const res = await fetch(`${this.url}/mcp`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "Accept": "application/json, text/event-stream" },
+      headers: this._headers(),
       body: JSON.stringify(body),
     });
     if (!res.ok) throw new Error(`MCP HTTP ${res.status}`);
+    // The server names the session in its answer to initialize and refuses later calls without it.
+    this.sessionId = res.headers.get("mcp-session-id") || this.sessionId;
     const ct = res.headers.get("content-type") || "";
     const json = ct.includes("text/event-stream")
       ? await this._readSSE(res)
@@ -1294,7 +1606,7 @@ class MCPClient {
     const body = { jsonrpc: "2.0", method };
     this._emit({ dir: "out", layer: "mcp-http", method, body, ts: Date.now(), notification: true });
     await fetch(`${this.url}/mcp`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      method: "POST", headers: this._headers(), body: JSON.stringify(body),
     }).catch(() => {});
   }
 
@@ -1392,41 +1704,52 @@ const TOOLS = [
   },
   {
     name: "subscribe_once",
-    description: "Subscribe to a topic and return the first message received.",
+    description:
+      "Return the next message on a topic, waiting up to `timeout` seconds. Arrays longer than max_array_len " +
+      "items, and strings four times that (an image's data), are cut to {length, head}; 0 keeps them whole.\n" +
+      "Example:\nsubscribe_once(topic='/ts1/turtle1/pose', msg_type='turtlesim/msg/Pose')",
     parameters: {
       type: "object",
       properties: {
         topic:    { type: "string" },
         msg_type: { type: "string", description: "ROS message type, e.g. turtlesim/msg/Pose" },
-        timeout:  { type: "number", description: "Timeout in seconds (default 5)", default: 5 },
+        timeout:  { type: "number", description: "Seconds", default: 5 },
+        max_array_len: { type: "number", description: "Items; 0 = no cut", default: 1000 },
       },
       required: ["topic", "msg_type"],
     },
-    handler: async ({ topic, msg_type, timeout = 5 }) => {
+    handler: async ({ topic, msg_type, timeout = 5, max_array_len = 1000 }) => {
       const msg = await subscribeOnce(topic, msg_type, timeout * 1000);
       if (state.selected?.kind === "topic" && state.selected?.name === topic) showMsgCard(msg);
-      return msg;
+      return shrink(msg, max_array_len);
     },
   },
   {
     name: "subscribe_for_duration",
-    description: "Subscribe to a topic and collect messages for a given duration.",
+    description:
+      "Collect the messages on a topic for `duration` seconds, or until max_messages. Arrays longer than " +
+      "max_array_len items, and strings four times that, are cut to {length, head}; 0 keeps them whole.\n" +
+      "Example:\nsubscribe_for_duration(topic='/scan', msg_type='sensor_msgs/msg/LaserScan', duration=2, max_messages=5)",
     parameters: {
       type: "object",
       properties: {
         topic:        { type: "string" },
         msg_type:     { type: "string" },
-        duration:     { type: "number", description: "Duration in seconds" },
+        duration:     { type: "number", description: "Seconds" },
         max_messages: { type: "number", description: "Stop after this many messages", default: 100 },
+        max_array_len: { type: "number", description: "Items; 0 = no cut", default: 1000 },
       },
       required: ["topic", "msg_type", "duration"],
     },
-    handler: async ({ topic, msg_type, duration, max_messages = 100 }) =>
-      subscribeForDuration(topic, msg_type, duration, max_messages),
+    handler: async ({ topic, msg_type, duration, max_messages = 100, max_array_len = 1000 }) =>
+      shrink(await subscribeForDuration(topic, msg_type, duration, max_messages), max_array_len),
   },
   {
     name: "publish_once",
-    description: "Publish a single message to a topic.",
+    description:
+      "Publish one message to a topic. The message is checked against its type first: a wrong type or " +
+      "field name is an error that names it.\n" +
+      "Example:\npublish_once(topic='/chatter', msg_type='std_msgs/msg/String', msg={'data': 'hello'})",
     parameters: {
       type: "object",
       properties: {
@@ -1437,6 +1760,7 @@ const TOOLS = [
       required: ["topic", "msg_type", "msg"],
     },
     handler: async ({ topic, msg_type, msg }) => {
+      await checkPublish(topic, msg_type, [msg]);
       const rosTopic = new ROSLIB.Topic({ ros: state.ros, name: topic, messageType: msg_type });
       rosTopic.advertise();
       rosTopic.publish(new ROSLIB.Message(msg));
@@ -1447,7 +1771,10 @@ const TOOLS = [
   },
   {
     name: "publish_for_durations",
-    description: "Publish a sequence of messages with delays between each.",
+    description:
+      "Publish a sequence of messages, each followed by its duration in seconds. rate_hz=0 publishes each once and waits; " +
+      "rate_hz>0 re-publishes it at that rate for its duration. Use rate_hz=10 for velocity commands, since base controllers " +
+      "stop when cmd_vel is not refreshed, and end with a zero-velocity message.",
     parameters: {
       type: "object",
       properties: {
@@ -1455,11 +1782,12 @@ const TOOLS = [
         msg_type:  { type: "string" },
         messages:  { type: "array", items: { type: "object" }, description: "Array of message payloads" },
         durations: { type: "array", items: { type: "number" }, description: "Delay in seconds after each message" },
+        rate_hz:   { type: "number", description: "Hz; 0 = publish each message once", default: 0 },
       },
       required: ["topic", "msg_type", "messages", "durations"],
     },
-    handler: async ({ topic, msg_type, messages, durations }) => {
-      await publishForDurations(topic, msg_type, messages, durations);
+    handler: async ({ topic, msg_type, messages, durations, rate_hz = 0 }) => {
+      await publishForDurations(topic, msg_type, messages, durations, rate_hz);
       return { published: messages.length, topic };
     },
   },
@@ -1486,7 +1814,7 @@ const TOOLS = [
       if (angular_velocity <= 0) throw new Error("angular_velocity must be > 0");
       const angleRad = (angle_deg * Math.PI) / 180;
       const duration = Math.abs(angleRad) / angular_velocity;
-      await publishMotion(cmd_vel_topic, msg_type, { angularZ: Math.sign(angleRad) * angular_velocity }, duration);
+      await publishMotion([{ topic: cmd_vel_topic, msgType: msg_type, angularZ: Math.sign(angleRad) * angular_velocity }], duration);
       return {
         success: true,
         angle_deg,
@@ -1517,7 +1845,7 @@ const TOOLS = [
     handler: async ({ cmd_vel_topic, msg_type, distance_m, linear_velocity = 0.5 }) => {
       if (linear_velocity <= 0) throw new Error("linear_velocity must be > 0");
       const duration = Math.abs(distance_m) / linear_velocity;
-      await publishMotion(cmd_vel_topic, msg_type, { linearX: Math.sign(distance_m) * linear_velocity }, duration);
+      await publishMotion([{ topic: cmd_vel_topic, msgType: msg_type, linearX: Math.sign(distance_m) * linear_velocity }], duration);
       return {
         success: true,
         distance_m,
@@ -1601,6 +1929,15 @@ const TOOLS = [
     },
   },
   {
+    name: "stop_robots",
+    description:
+      "Stop every robot now: ends any motion still running (turn_by_angle, move_by_distance, move_robots, " +
+      "publish_for_durations) and publishes a zero velocity to every Twist topic whose name starts with cmd_vel. " +
+      "Returns the topics the stop was sent to.\nExample:\nstop_robots()",
+    parameters: { type: "object", properties: {} },
+    handler: stopAllRobots,
+  },
+  {
     name: "move_robots",
     description:
       "Move multiple robots simultaneously. All start and stop at the same time. " +
@@ -1630,26 +1967,12 @@ const TOOLS = [
       if (!state.ros || !state.connected) throw new Error("Not connected");
       if (!robots || robots.length === 0) throw new Error("robots list cannot be empty");
 
-      const prepared = robots.map(r => {
-        const stamped = r.msg_type.includes("TwistStamped");
-        const header   = { stamp: { sec: 0, nanosec: 0 }, frame_id: "" };
-        const baseVel  = { linear: { x: r.linear_x || 0 }, angular: { z: r.angular_z || 0 } };
-        const baseStop = { linear: { x: 0 }, angular: { z: 0 } };
-        return {
-          rosTopic: new ROSLIB.Topic({ ros: state.ros, name: r.cmd_vel_topic, messageType: r.msg_type }),
-          velMsg:   stamped ? { header, twist: baseVel }  : baseVel,
-          stopMsg:  stamped ? { header, twist: baseStop } : baseStop,
-          topic:    r.cmd_vel_topic,
-        };
-      });
+      await publishMotion(
+        robots.map(r => ({ topic: r.cmd_vel_topic, msgType: r.msg_type, linearX: r.linear_x || 0, angularZ: r.angular_z || 0 })),
+        duration,
+      );
 
-      prepared.forEach(r => r.rosTopic.advertise());
-      prepared.forEach(r => r.rosTopic.publish(new ROSLIB.Message(r.velMsg)));
-      await sleep(duration * 1000);
-      prepared.forEach(r => r.rosTopic.publish(new ROSLIB.Message(r.stopMsg)));
-      prepared.forEach(r => r.rosTopic.unadvertise());
-
-      return { success: true, robots_moved: prepared.length, duration_s: duration, topics: prepared.map(r => r.topic) };
+      return { success: true, duration_s: duration, topics: robots.map(r => r.cmd_vel_topic) };
     },
   },
   {
@@ -1691,31 +2014,43 @@ const TOOLS = [
 ];
 
 let _webmcpActive = false;
+let _webmcpRegistration = null;  // aborting it unregisters the tools of the previous call
 
-function registerWebMCPTools() {
+async function registerWebMCPTools() {
   const dot  = document.getElementById("webmcp-status-dot");
   const text = document.getElementById("webmcp-status-text");
 
-  if (!navigator.modelContext) {
+  // Chrome 152 removed navigator.modelContext in favour of document.modelContext.
+  const modelContext = document.modelContext || navigator.modelContext;
+  if (!modelContext) {
     if (dot)  dot.className  = "status-dot";
     if (text) text.textContent = "WebMCP · inactive";
-    console.info("[WebMCP] navigator.modelContext not available — tools not registered");
+    console.info("[WebMCP] document.modelContext not available — tools not registered");
     return;
   }
 
+  _webmcpRegistration?.abort();
+  _webmcpRegistration = new AbortController();
+  const { signal } = _webmcpRegistration;
+
   let registered = 0;
   let lastError = null;
-  const activeTools = getActiveTools();
-  for (const tool of activeTools) {
+  for (const tool of getActiveTools()) {
     try {
-      navigator.modelContext.registerTool({
+      // registerTool returns a promise since Chrome 151; a duplicate name rejects it.
+      await modelContext.registerTool({
         name: tool.name,
         description: tool.description,
         inputSchema: tool.parameters,
-        execute: (params) => chatExecuteToolCall(tool.name, params),
-      });
+        execute: async (params) => {
+          const result = await chatExecuteToolCall(tool.name, params);
+          return typeof result === "string" ? result : JSON.stringify(result);
+        },
+      }, { signal });
       registered++;
+      if (signal.aborted) return;  // a newer registration took over; the status is its to set
     } catch (err) {
+      if (signal.aborted) return;
       lastError = err;
       console.warn(`[WebMCP] Failed to register tool "${tool.name}":`, err);
     }
@@ -1899,6 +2234,7 @@ async function connectMCP(url) {
   try {
     const { serverInfo, tools } = await mcpClient.connect(url);
     updateMCPStatusDot("connected");
+    updateStopBtn();
     if (btn) { btn.textContent = "Disconnect"; btn.disabled = false; }
     toast(`Connected to ${serverInfo?.name || "MCP server"} · ${tools.length} tools`, "ok");
     registerWebMCPTools();
@@ -1913,6 +2249,7 @@ async function connectMCP(url) {
 function disconnectMCP() {
   mcpClient.disconnect();
   updateMCPStatusDot("disconnected");
+  updateStopBtn();
   const btn = document.getElementById("mcp-connect-btn");
   if (btn) { btn.textContent = "Connect"; btn.disabled = false; }
   registerWebMCPTools();
@@ -2324,6 +2661,22 @@ function renderMarkdown(text) {
 }
 
 // ── Init ───────────────────────────────────────────────────────────────────────
+
+document.getElementById("stop-btn").addEventListener("click", async () => {
+  const { stopped, server_stopped } = await stopAllRobots();
+  toast([
+    stopped.length ? `Stop sent to ${stopped.join(", ")}` : "",
+    server_stopped ? "Stop sent to the Python server" : "",
+  ].filter(Boolean).join(". ") || "Motions ended. No cmd_vel topic to send a stop to", "ok");
+});
+// A velocity held by this page must not outlive it.
+window.addEventListener("blur", stopDriving);
+window.addEventListener("pagehide", () => {
+  state.stopCount++;
+  stopDriving();
+  stopContinuousPublish();
+  state.motionStops.forEach(stop => stop());
+});
 
 document.getElementById("connect-btn").addEventListener("click", () => {
   if (state.connected) { disconnect(); return; }
