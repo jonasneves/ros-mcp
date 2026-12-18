@@ -5,6 +5,9 @@ Copy this file into an app the internet cannot reach. Three ways in:
     # an existing MCP server (FastMCP from the official SDK, or the fastmcp package); its
     # tools' ctx.elicit() asks the user in the client, through the relay:
     await serve_mcp(mcp, key=key, allow=["github-login"])
+    # and, to show the user what a write tool would change before it runs, name the read tool
+    # that reports the state it writes and the arguments the two share:
+    await serve_mcp(mcp, key=key, confirm={"set_parameter": ("get_parameter", ["name"])})
 
     # tools by hand:
     await serve(key=key, server={"name": "my-app", "version": "1"}, tools=[...],
@@ -32,6 +35,9 @@ from typing import Any, Awaitable, Callable, Optional
 
 RELAY = "https://relay.site-mcp.com"
 PING_S = 20
+# A socket whose network went away without a close never errors on its own, so one that sends
+# nothing back this long after a ping is closed and replaced.
+PONG_WAIT_S = 10
 MAX_BACKOFF_S = 30
 # The relay keeps a stream open this long from the app's first question, so no answer comes later.
 ASK_TIMEOUT_S = 10 * 60
@@ -135,14 +141,23 @@ async def serve(*, key: str, server: dict, tools: list, on_call: Optional[Callab
             async with websockets.connect(url, ping_interval=None, max_size=None) as ws:
                 await ws.send(hello)
 
+                loop = asyncio.get_running_loop()
+                heard = [loop.time()]
+
                 async def pinger():
                     while True:
                         await asyncio.sleep(PING_S)
+                        sent = loop.time()
                         await ws.send("ping")
+                        await asyncio.sleep(PONG_WAIT_S)
+                        if heard[0] < sent:
+                            await ws.close()
+                            return
 
                 ping_task = asyncio.create_task(pinger())
                 try:
                     async for data in ws:
+                        heard[0] = loop.time()
                         if data == "pong":
                             continue
                         frame = json.loads(data)
@@ -209,11 +224,16 @@ async def _answer(ws, frame: dict, on_call) -> None:
 async def serve_mcp(mcp: Any, *, key: str, allow: Optional[list] = None, name: Optional[str] = None,
                     version: str = "1", instructions: Optional[str] = None, offline: Optional[str] = None,
                     relay: str = RELAY, on_status: Callable[[str], Any] = _log,
-                    ask_timeout: float = ASK_TIMEOUT_S) -> None:
+                    ask_timeout: float = ASK_TIMEOUT_S, confirm: Optional[dict] = None) -> None:
     """Serve an existing FastMCP server through the relay, unchanged: every request reaches it
     over an in-memory MCP connection, so tools, prompts and resources behave as over stdio. A
     tool's ctx.elicit() goes to the client on that call's stream, and raises when the client
-    cannot take it (it does not accept a stream) or does not answer within ask_timeout."""
+    cannot take it (it does not accept a stream) or does not answer within ask_timeout.
+
+    `confirm` maps a write tool to (read tool, [argument names both take]). A call to the write
+    tool first calls the read tool with those arguments, asks the user with the state it
+    returned beside the values the call would write, and runs only if the user accepts and a
+    second read still returns that state. It is refused when the client cannot be asked."""
     import anyio
     from mcp.shared.memory import create_client_server_memory_streams
 
@@ -221,15 +241,41 @@ async def serve_mcp(mcp: Any, *, key: str, allow: Optional[list] = None, name: O
     async with create_client_server_memory_streams() as ((read, write), (server_read, server_write)):
         async with anyio.create_task_group() as tg:
             tg.start_soon(low.run, server_read, server_write, low.create_initialization_options())
-            bridge = _Bridge(read, write, ask_timeout)
+            bridge = _Bridge(read, write, ask_timeout, confirm or {})
             tg.start_soon(bridge.route)
             init = await bridge.start()
             tools = (await bridge.call("tools/list", {})).get("result", {}).get("tools", [])
+            # A misspelt name would leave its write tool running unasked.
+            unknown = {n for write, (reads, _) in (confirm or {}).items() for n in (write, reads)} - {t["name"] for t in tools}
+            if unknown:
+                raise ValueError(f"confirm names tools this server does not have: {', '.join(sorted(unknown))}")
             info = {**(init.get("serverInfo") or {}), "name": name or getattr(mcp, "name", "mcp"), "version": version}
             bridge.info = {**init, "serverInfo": info, **({"instructions": instructions} if instructions else {})}
             await serve(key=key, server=info, tools=tools, on_rpc=bridge.on_rpc, allow=allow,
                         instructions=bridge.info.get("instructions"), offline=offline, relay=relay, on_status=on_status)
             tg.cancel_scope.cancel()
+
+
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+
+
+def _preview(name: str, args: dict, shared: list, state: Any) -> str:
+    """What the user is asked: the call, then each value it writes beside the one the read tool
+    returned under the same name. A read whose result has no such name is shown whole."""
+    lines = [f"{name}({', '.join(f'{k}={_text(args[k])}' for k in shared if k in args)})"]
+    matched = False
+    for k, v in args.items():
+        if k in shared:
+            continue
+        if isinstance(state, dict) and k in state:
+            matched = True
+            lines.append(f"{k}: {_text(v)} (unchanged)" if state[k] == v else f"{k}: {_text(state[k])} \u2192 {_text(v)}")
+        else:
+            lines.append(f"{k}: {_text(v)}")
+    if not matched:
+        lines.append(f"Now: {_text(state)}")
+    return "\n".join(lines)
 
 
 class _Bridge:
@@ -240,8 +286,8 @@ class _Bridge:
 
     PROTOCOL_VERSION = "2025-11-25"
 
-    def __init__(self, read, write, ask_timeout: float):
-        self._read, self._write, self._ask_timeout = read, write, ask_timeout
+    def __init__(self, read, write, ask_timeout: float, confirm: dict):
+        self._read, self._write, self._ask_timeout, self._confirm = read, write, ask_timeout, confirm
         self._next = 0
         self._answers: dict = {}  # bridge id -> future of the server's response
         self._calls: dict = {}    # bridge id -> (caller's id, relay context) while forwarded
@@ -295,8 +341,45 @@ class _Bridge:
             return ok({**self.info, "protocolVersion": asked if asked in self._versions() else self.PROTOCOL_VERSION})
         if method == "ping":
             return ok({})
+        if method == "tools/call" and isinstance(params, dict) and params.get("name") in self._confirm:
+            refused = await self._refused(params["name"], params.get("arguments") or {}, ctx)
+            if refused:
+                return ok({"content": [{"type": "text", "text": f"{params['name']} was not run: {refused}"}], "isError": True})
         answer = await self.call(method, params, ctx, mid)
         return {**answer, "id": mid}
+
+    async def _refused(self, name: str, args: dict, ctx: _Context) -> Optional[str]:
+        """Why this write must not run, or None once the user approved it against the state it
+        was shown and that state still holds."""
+        reads, shared = self._confirm[name]
+
+        async def state():
+            answer = await self.call("tools/call", {"name": reads, "arguments": {k: args[k] for k in shared if k in args}})
+            if "error" in answer:
+                return (answer["error"] or {}).get("message")
+            result = answer.get("result") or {}
+            if result.get("structuredContent") is not None:
+                return result["structuredContent"]
+            text = "\n".join(c.get("text", "") for c in result.get("content") or [] if c.get("type") == "text")
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+
+        shown = await state()
+        try:
+            reply = await ctx.request("elicitation/create", {"message": _preview(name, args, shared, shown),
+                                                             "requestedSchema": {"type": "object", "properties": {}}}, self._ask_timeout)
+        except ClientError as error:
+            return f"it needs the user's approval, and the client could not be asked. {error}"
+        except asyncio.TimeoutError:
+            return "it needs the user's approval, and the user did not answer in time."
+        if reply.get("action") != "accept":
+            return "the user did not approve it."
+        now = await state()
+        if now != shown:
+            return f"the state changed after the user was shown it. {reads} now returns: {_text(now)}"
+        return None
 
     def _versions(self) -> list:
         try:
